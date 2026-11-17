@@ -77,7 +77,10 @@ func (ctrl *FeatureController) Edit() {
 		feature.UpdateSymbolsTradePrecision() // 更新合约交易精度
 	}()
 
-	ctrl.BindJSON(&symbols)
+	if err := bindJSONFlexible(ctrl.Ctx.Input.RequestBody, &symbols, []string{"profit", "loss", "usdt"}); err != nil {
+		ctrl.Ctx.Resp(utils.ResJson(400, nil, "参数格式错误: "+err.Error()))
+		return
+	}
 
 	_, err := o.Update(&symbols) // _ 是受影响的条数
 	if err != nil {
@@ -176,7 +179,10 @@ func (ctrl *FeatureController) UpdateEnable() {
 
 func (ctrl *FeatureController) BatchEdit() {
 	params := new(BatchEditParams)
-	ctrl.BindJSON(&params)
+	if err := bindJSONFlexible(ctrl.Ctx.Input.RequestBody, params, []string{"usdt", "profit", "loss", "leverage"}); err != nil {
+		ctrl.Ctx.Resp(utils.ResJson(400, nil, "参数格式错误: "+err.Error()))
+		return
+	}
 	query := "UPDATE symbols SET"
 	bindData := []interface{}{}
 
