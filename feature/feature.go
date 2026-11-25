@@ -39,6 +39,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 		logs.Error("account trade runner rejected:", err)
 		return
 	}
+	observer := beginMainEntryObservation(runner)
 	systemConfig := runner.Config
 	source := "start_trade"
 	if runner.AccountID == binance.LeadAccountID {
@@ -46,30 +47,19 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 	}
 	ctx := binanceapiusage.WithSource(context.Background(), source)
 
-	/************************************************寻找交易币种 start******************************************************************* */
+	// Exit evaluation requires the complete locally configured symbol set,
+	// not an entry-only candidate selection. A failed/empty entry selector
+	// must never prevent existing Managed positions from closing.
 	allCoins, err := runner.LoadSymbols()
 	if err != nil {
+		observer.global("symbols_unavailable")
 		logs.Error("GetAllSymbols err:", err)
 		return
 	}
-	coins, selectionErr := runner.SelectCoins(systemConfig, allCoins)
-	if selectionErr != nil {
-		logs.Error("account-scoped selector:", selectionErr)
-		return
-	}
-	if coins == nil {
-		logs.Error("coins SelectCoins is nil")
-		return
-	}
-	if runner.AccountID == binance.MainAccountID && systemConfig.FutureStrategyCoin == "smart_local_v2" {
-		logMainEmptySmartSelection(allCoins, len(coins))
-	}
-
-	/************************************************寻找交易币种 end******************************************************************* */
-
 	/************************************************获取账户信息 start******************************************************************* */
 	positions, err := runner.ReadPositions(ctx)
 	if err != nil {
+		observer.global("positions_unavailable")
 		logs.Info("Sleep 30s for limit")
 		runner.Sleep(30 * time.Second)
 		return
@@ -78,6 +68,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 	allOpenOrders, err := runner.ReadOpenOrders(ctx)
 	// allOpenOrders, err := binance.GetOpenOrder()
 	if err != nil {
+		observer.global("open_orders_unavailable")
 		logs.Info("Sleep 30s for limit")
 		runner.Sleep(30 * time.Second)
 		return
@@ -85,6 +76,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 	cycleAccount := newTradeCycleAccountSnapshot(positions, allOpenOrders)
 	managedPositions, err := runner.SyncPositions(positions)
 	if err != nil {
+		observer.global("ownership_sync_failed")
 		logs.Error("sync strategy-exit ownership:", err)
 		return
 	}
@@ -138,7 +130,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 			// 触发策略,风向改变,强制平仓
 			logs.Info("%s:auto_stop_start", position.Symbol)
 			if position.Side == "LONG" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -171,7 +163,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 				}
 			}
 			if position.Side == "SHORT" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -209,7 +201,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 		case tradeExitLoss:
 			//
 			if position.Side == "LONG" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -242,7 +234,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 				}
 			}
 			if position.Side == "SHORT" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -279,7 +271,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 		case tradeExitProfit:
 
 			if position.Side == "LONG" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeLong)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -312,7 +304,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 				}
 			}
 			if position.Side == "SHORT" {
-				_, err := runner.SubmitClose(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
+				_, err := runner.submitCloseWithEntryCooldown(managedPosition.Owner, managedPosition.SourceRef, position.Symbol, positionAmtFloatAbs, futures.PositionSideTypeShort)
 				if err == nil {
 					// 委托确认不等于真实成交
 
@@ -351,24 +343,79 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 	}
 	/*************************************************平仓 end************************************************************ */
 
-	// Exit/reconcile is always allowed even if Lead opens are paused.
+	// Exit/reconcile (and owned timeout-order cleanup) is always allowed
+	// even while Main/Lead NEW entries are paused.
 	if !runner.AllowNewOpens {
 		return
+	}
+	// A recently submitted entry/exit prohibits NEW entries only. Existing
+	// managed positions have already been checked for urgent closes above.
+	if runner.OpenCooldown.blocksAt(time.Now()) {
+		return
+	}
+	// Candidate selection is an OPEN-only dependency. Run it only after
+	// existing Managed positions have had their close opportunity.
+	coins, selectionErr := runner.SelectCoins(systemConfig, allCoins)
+	if selectionErr != nil {
+		observer.global("selector_unavailable")
+		logs.Error("account-scoped selector:", selectionErr)
+		return
+	}
+	if coins == nil {
+		observer.global("selector_unavailable")
+		logs.Error("coins SelectCoins is nil")
+		return
+	}
+	if runner.AccountID == binance.MainAccountID && systemConfig.FutureStrategyCoin == "smart_local_v2" {
+		logMainEmptySmartSelection(allCoins, len(coins))
+	}
+	// Diagnostics describe only the ACTUAL selector batch. Neither disabled
+	// symbols nor enabled-but-unselected symbols have entered the entry
+	// evaluation path; recording all of them hid genuine decisions behind
+	// the 200-row cap. When there is no batch, report that fact globally.
+	if observer.enabled {
+		if len(coins) == 0 {
+			observer.global("no_candidate")
+		}
+		for _, coin := range coins {
+			if coin == nil {
+				continue
+			}
+			observer.both(coin.Symbol, "not_evaluated")
+		}
 	}
 	/*************************************************检查当前仓位数量 start************************************************************ */
 	// 当前亏损的数量过多时，停止开仓
 	if lossCount >= systemConfig.LossMaxCount {
+		for _, coin := range coins {
+			if coin != nil {
+				observer.both(coin.Symbol, "max_losing_positions")
+			}
+		}
+		observer.global("max_losing_positions")
 		logs.Info("the loss count is %d, is over max %d, stop open new order", lossCount, systemConfig.LossMaxCount)
 		return
 	}
 
 	allMyCount := cycleAccount.AccountSlotCount()
 	if allMyCount >= systemConfig.FutureMaxCount {
+		for _, coin := range coins {
+			if coin != nil {
+				observer.both(coin.Symbol, "max_positions")
+			}
+		}
+		observer.global("max_positions")
 		logs.Info("position + open order: %d, is over max %d, stop open new order", allMyCount, systemConfig.FutureMaxCount)
 		return
 	}
 
 	if systemConfig.FutureAllowLong != 1 && systemConfig.FutureAllowShort != 1 {
+		for _, coin := range coins {
+			if coin != nil {
+				observer.both(coin.Symbol, "direction_off")
+			}
+		}
+		observer.global("direction_off")
 		logs.Info("the base config don't allow long and allow short")
 		return
 	}
@@ -377,8 +424,13 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 	/*************************************************开仓(根据选币策略选中的币) start************************************************************ */
 	isOpen := false
 
-	for _, coin := range coins {
+	for idx, coin := range coins {
 		if cycleAccount.AccountSlotCount() >= systemConfig.FutureMaxCount {
+			for _, remaining := range coins[idx:] {
+				if remaining != nil {
+					observer.both(remaining.Symbol, "max_positions")
+				}
+			}
 			logs.Info("position + open order reached max during current cycle: %d/%d", cycleAccount.AccountSlotCount(), systemConfig.FutureMaxCount)
 			break
 		}
@@ -386,6 +438,7 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 			continue
 		}
 		if _, exist := openBlockedSymbols[coin.Symbol]; exist { // 已有 managed 持仓
+			observer.both(coin.Symbol, "existing_position")
 			continue
 		}
 		symbol := coin.Symbol
@@ -393,15 +446,41 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 		stepSize := coin.StepSize                            // 交易数量精度
 		usdt_float64, _ := strconv.ParseFloat(coin.Usdt, 64) // 交易金额
 		leverage_float64 := float64(coin.Leverage)           // 合约倍数
-		openResult := runner.EvaluateEntry(coin, positions)
-		if !openResult.CanLong && !openResult.CanShort {
-			logs.Info("%s:no trading strategy conditions passed", symbol)
-			continue
-		}
+		// Reuse this cycle's account snapshot. These checks only observe
+		// already-evaluated guards; they do not change trading decisions.
 		hasBuyOrderLong := cycleAccount.HasOpeningOrder(symbol, futures.PositionSideTypeLong)
 		hasBuyOrderShort := cycleAccount.HasOpeningOrder(symbol, futures.PositionSideTypeShort)
 		hasPositionLong := cycleAccount.HasPosition(symbol, futures.PositionSideTypeLong)
 		hasPositionShort := cycleAccount.HasPosition(symbol, futures.PositionSideTypeShort)
+		openResult := runner.EvaluateEntry(coin, positions)
+		switch {
+		case systemConfig.FutureAllowLong != 1:
+			observer.record(symbol, "LONG", "direction_off")
+		case hasPositionLong:
+			observer.record(symbol, "LONG", "existing_position")
+		case hasBuyOrderLong:
+			observer.record(symbol, "LONG", "pending_order")
+		case !openResult.CanLong:
+			observer.record(symbol, "LONG", "strategy_not_matched")
+		default:
+			observer.record(symbol, "LONG", "not_evaluated")
+		}
+		switch {
+		case systemConfig.FutureAllowShort != 1:
+			observer.record(symbol, "SHORT", "direction_off")
+		case hasPositionShort:
+			observer.record(symbol, "SHORT", "existing_position")
+		case hasBuyOrderShort:
+			observer.record(symbol, "SHORT", "pending_order")
+		case !openResult.CanShort:
+			observer.record(symbol, "SHORT", "strategy_not_matched")
+		default:
+			observer.record(symbol, "SHORT", "not_evaluated")
+		}
+		if !openResult.CanLong && !openResult.CanShort {
+			logs.Info("%s:no trading strategy conditions passed", symbol)
+			continue
+		}
 
 		if systemConfig.FutureAllowLong == 1 && hasPositionLong == false && hasBuyOrderLong == false && openResult.CanLong {
 			buyPrice, _, err := runner.Depth(ctx, symbol, 5) // 平均买价
@@ -409,15 +488,24 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 				buyPrice = utils.GetTradePrecision(buyPrice, tickSize)   // 合理精度的价格
 				quantity := (usdt_float64 / buyPrice) * leverage_float64 // 购买数量
 				quantity = utils.GetTradePrecision(quantity, stepSize)   // 合理精度的价格
+				if quantity <= 0 || math.IsNaN(quantity) || math.IsInf(quantity, 0) || buyPrice <= 0 {
+					observer.record(symbol, "LONG", "invalid_quantity")
+				}
 
 				if runner.riskAllowsOpen(ctx, coin, futures.PositionSideTypeLong, quantity, buyPrice) {
 					if err := runner.EnsureConfig(ctx, coin); err != nil {
+						observer.record(symbol, "LONG", "trade_config_failed")
 						logs.Error("account trade configuration rejected:", err)
 						continue
 					} // 更新倍率和仓位模式
 
 					if systemConfig.FutureOrderType == "MARKET" {
 						_, err := runner.SubmitOpen(cycleAccount, symbol, quantity, 0, futures.SideTypeBuy, futures.PositionSideTypeLong, futures.OrderTypeMarket, openResult.LongStrategyHash)
+						if err != nil {
+							observer.record(symbol, "LONG", "order_submit_failed")
+						} else {
+							observer.record(symbol, "LONG", "order_submitted")
+						}
 						if err == nil {
 							// 委托确认不等于真实成交
 							buyPrice := utils.GetTradePrecision(buyPrice*1.0012, coin.TickSize) // 价格上浮 0.1%(原因是市价买入通常会比当前价格高)
@@ -447,6 +535,11 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 						}
 					} else {
 						_, err := runner.SubmitOpen(cycleAccount, symbol, quantity, buyPrice, futures.SideTypeBuy, futures.PositionSideTypeLong, futures.OrderTypeLimit, openResult.LongStrategyHash)
+						if err != nil {
+							observer.record(symbol, "LONG", "order_submit_failed")
+						} else {
+							observer.record(symbol, "LONG", "order_submitted")
+						}
 						if err == nil {
 							// 下单确认不等于成交，真实历史由 Managed/Fill 记录
 							isOpen = true
@@ -475,7 +568,13 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 						}
 					}
 				}
+			} else {
+				observer.record(symbol, "LONG", "depth_unavailable")
 			}
+		}
+		if cycleAccount.AccountSlotCount() >= systemConfig.FutureMaxCount &&
+			systemConfig.FutureAllowShort == 1 && !hasPositionShort && !hasBuyOrderShort && openResult.CanShort {
+			observer.record(symbol, "SHORT", "max_positions")
 		}
 		if cycleAccount.AccountSlotCount() < systemConfig.FutureMaxCount && systemConfig.FutureAllowShort == 1 && hasPositionShort == false && hasBuyOrderShort == false && openResult.CanShort {
 
@@ -484,15 +583,24 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 				sellPrice = utils.GetTradePrecision(sellPrice, tickSize)  // 合理精度的价格
 				quantity := (usdt_float64 / sellPrice) * leverage_float64 // 购买数量
 				quantity = utils.GetTradePrecision(quantity, stepSize)    // 合理精度的价格
+				if quantity <= 0 || math.IsNaN(quantity) || math.IsInf(quantity, 0) || sellPrice <= 0 {
+					observer.record(symbol, "SHORT", "invalid_quantity")
+				}
 
 				if runner.riskAllowsOpen(ctx, coin, futures.PositionSideTypeShort, quantity, sellPrice) {
 					if err := runner.EnsureConfig(ctx, coin); err != nil {
+						observer.record(symbol, "SHORT", "trade_config_failed")
 						logs.Error("account trade configuration rejected:", err)
 						continue
 					} // 更新倍率和仓位模式
 
 					if systemConfig.FutureOrderType == "MARKET" {
 						_, err := runner.SubmitOpen(cycleAccount, symbol, quantity, 0, futures.SideTypeSell, futures.PositionSideTypeShort, futures.OrderTypeMarket, openResult.ShortStrategyHash)
+						if err != nil {
+							observer.record(symbol, "SHORT", "order_submit_failed")
+						} else {
+							observer.record(symbol, "SHORT", "order_submitted")
+						}
 						if err == nil {
 							// 委托确认不等于真实成交
 							sellPrice := utils.GetTradePrecision(sellPrice*0.9988, coin.TickSize) // 价格下调 0.12%(原因是市价买入通常会比当前价格高)
@@ -522,6 +630,11 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 						}
 					} else {
 						_, err := runner.SubmitOpen(cycleAccount, symbol, quantity, sellPrice, futures.SideTypeSell, futures.PositionSideTypeShort, futures.OrderTypeLimit, openResult.ShortStrategyHash)
+						if err != nil {
+							observer.record(symbol, "SHORT", "order_submit_failed")
+						} else {
+							observer.record(symbol, "SHORT", "order_submitted")
+						}
 						if err == nil {
 							// 下单确认不等于成交，真实历史由 Managed/Fill 记录
 							isOpen = true
@@ -550,11 +663,15 @@ func runAccountTradeCycle(runner *accountTradeRunner) {
 						}
 					}
 				}
+			} else {
+				observer.record(symbol, "SHORT", "depth_unavailable")
 			}
 		}
 	}
 	if isOpen {
-		runner.Sleep(30 * time.Second) // 对当前账户单独冷却
+		// Do not block the shared Main/Lead tick or the next exit scan.
+		// The next cycle will skip only NEW entries for 3 minutes.
+		runner.OpenCooldown.blockFrom(time.Now())
 	}
 	/*************************************************开仓 end************************************************************ */
 }
@@ -881,15 +998,33 @@ func buildBatchInsertFuturesSymbolsSQL(items []futuresSymbolInsert) (string, []i
 
 // 更新币种信息
 func UpdateSymbolTradeInfo(symbols *models.Symbols) {
-	UpdateSymbolTradeInfoContext(context.Background(), symbols)
+	if err := UpdateSymbolTradeInfoContext(context.Background(), symbols); err != nil {
+		logs.Warning("Main futures symbol trade config not confirmed: ", err)
+	}
 }
 
-func UpdateSymbolTradeInfoContext(ctx context.Context, symbols *models.Symbols) {
-	marginType := futures.MarginTypeIsolated
-	if symbols.MarginType == "CROSSED" {
-		marginType = futures.MarginTypeCrossed
+// The exchange must confirm margin mode AND leverage before a new OPEN.
+// A failed or unknown result is not evidence of correct account settings.
+func UpdateSymbolTradeInfoContext(ctx context.Context, symbols *models.Symbols) error {
+	if ctx == nil || symbols == nil {
+		return fmt.Errorf("missing Main futures trade config context or symbol")
 	}
-	_ = binance.EnsureTradeConfigContext(ctx, symbols.Symbol, marginType, int(symbols.Leverage))
+	var marginType futures.MarginType
+	switch symbols.MarginType {
+	case "ISOLATED":
+		marginType = futures.MarginTypeIsolated
+	case "CROSSED":
+		marginType = futures.MarginTypeCrossed
+	default:
+		return fmt.Errorf("invalid Main futures margin mode for %s", symbols.Symbol)
+	}
+	if symbols.Leverage <= 0 || symbols.Leverage > int64(^uint(0)>>1) {
+		return fmt.Errorf("invalid Main futures leverage for %s", symbols.Symbol)
+	}
+	if err := binance.EnsureTradeConfigContext(ctx, symbols.Symbol, marginType, int(symbols.Leverage)); err != nil {
+		return fmt.Errorf("Main futures margin/leverage not confirmed for %s: %w", symbols.Symbol, err)
+	}
+	return nil
 }
 
 // 更新所有币种的资金费率信息

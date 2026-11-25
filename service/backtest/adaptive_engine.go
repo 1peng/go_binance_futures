@@ -18,11 +18,45 @@ import (
 type ResolutionProviderFactory func() (historicalmarket.ResolutionProvider, error)
 
 type adaptiveRunState struct {
-	factory  ResolutionProviderFactory
-	provider historicalmarket.ResolutionProvider
-	evidence []historicalmarket.ResolutionEvidence
-	stats    ResolutionStats
-	activity func(string)
+	factory         ResolutionProviderFactory
+	provider        historicalmarket.ResolutionProvider
+	evidence        []historicalmarket.ResolutionEvidence
+	stats           ResolutionStats
+	activity        func(string)
+	closeProfiles   [2]closeRuleROIProfile // LONG, SHORT; compiled once for each run
+	formingProfiles [2]bool                // strict static-input dependency whitelist
+	profilesReady   bool
+}
+
+// prepareCloseProfiles reuses the existing conservative ROI dependency analyzer.
+// These profiles are immutable for the duration of one strategy snapshot.
+func (state *adaptiveRunState) prepareCloseProfiles(rules []Rule) {
+	state.closeProfiles[0] = analyzeCloseRuleROIProfile(rules, "LONG")
+	state.closeProfiles[1] = analyzeCloseRuleROIProfile(rules, "SHORT")
+	state.formingProfiles[0] = canReuseFormingCloseEnvironment(rules, "LONG")
+	state.formingProfiles[1] = canReuseFormingCloseEnvironment(rules, "SHORT")
+	state.profilesReady = true
+}
+
+func (state *adaptiveRunState) closeProfile(rules []Rule, side string) closeRuleROIProfile {
+	if state.profilesReady {
+		if side == "SHORT" {
+			return state.closeProfiles[1]
+		}
+		return state.closeProfiles[0]
+	}
+	// Keep direct evaluateROIClose callers in legacy tests functional.
+	return analyzeCloseRuleROIProfile(rules, side)
+}
+
+func (state *adaptiveRunState) formingCloseProfile(rules []Rule, side string) bool {
+	if state.profilesReady {
+		if side == "SHORT" {
+			return state.formingProfiles[1]
+		}
+		return state.formingProfiles[0]
+	}
+	return canReuseFormingCloseEnvironment(rules, side)
 }
 
 type adaptiveCloseDecision struct {
@@ -38,8 +72,9 @@ type adaptiveCloseDecision struct {
 }
 
 type closeRuleROIProfile struct {
-	Eligible   bool
-	Thresholds []float64
+	Eligible     bool
+	Thresholds   []float64
+	FormingClose bool // separate exact-dynamic whitelist; never ROI range-prune
 }
 
 var (
@@ -232,9 +267,16 @@ func (state *adaptiveRunState) finalize(result *Result) {
 		stats := state.provider.Stats()
 		state.stats.SecondCacheHits = stats.SecondCacheHits
 		state.stats.TradeCacheHits = stats.TradeCacheHits
+		state.stats.MinuteTradeReuseHits = stats.MinuteTradeReuseHits
 		state.stats.ArchiveCacheHits = stats.ArchiveCacheHits
 		state.stats.ArchiveDownloads = stats.ArchiveDownloads
 		state.stats.DownloadBytes = stats.DownloadBytes
+		state.stats.ArchiveFetchMs = stats.ArchiveFetchMs
+		state.stats.ArchiveDownloadMs = stats.ArchiveDownloadMs
+		state.stats.ArchiveParseMs = stats.ArchiveParseMs
+		state.stats.SparseQueryMs = stats.SparseQueryMs
+		state.stats.ZipScannerOpens = stats.ZipScannerOpens
+		state.stats.ZipScannerRewinds = stats.ZipScannerRewinds
 	}
 	result.ResolutionStats = state.stats
 }
@@ -261,27 +303,36 @@ func (state *adaptiveRunState) evaluateROIClose(
 	// the whole minute. Prove that property before doing any high-resolution I/O:
 	// if the rule cannot be true anywhere inside the 1m ROI range, there is
 	// nothing for 1s/trades to resolve.
-	profile := analyzeCloseRuleROIProfile(rules, position.Side)
+	profile := state.closeProfile(rules, position.Side)
+	if !profile.Eligible && environment.adaptiveOptimized {
+		profile.FormingClose = state.formingCloseProfile(rules, position.Side)
+	}
 	var stableEnv map[string]interface{}
 	stableCondition := 0
-	if profile.Eligible && (!dataset.MarketConditionRequired || !hasMarketConditionInRange(dataset.MarketConditions, bar.OpenTime, bar.CloseTime)) {
+	if (profile.Eligible || profile.FormingClose) &&
+		(!dataset.MarketConditionRequired || !hasMarketConditionInRange(dataset.MarketConditions, bar.OpenTime, bar.CloseTime)) {
 		env, condition, err := environment.BuildIntrabar(bar.CloseTime, bar, position, cash, config)
 		if err == nil {
-			stableEnv, stableCondition = env, condition
-			possible, evalErr := ruleCanPassForROIRange(rules, position.Side, stableEnv, compiled, profile, candidate.MinROI, candidate.MaxROI, config)
-			if evalErr != nil {
-				return adaptiveCloseDecision{}, evalErr
+			// All completed-bar indicators and immutable Position.EntryPrice
+			// are constant for this minute. Only ROI and forming 1h Close[0]
+			// may be updated for the whitelisted dynamic-close expressions.
+			if profile.FormingClose && !prepareFormingCloseEnvironment(env) {
+				profile.FormingClose = false
+			} else {
+				stableEnv, stableCondition = env, condition
 			}
-			if !possible {
-				return adaptiveCloseDecision{}, nil
+			if stableEnv != nil && profile.Eligible {
+				possible, evalErr := ruleCanPassForROIRange(rules, position.Side, stableEnv, compiled, profile, candidate.MinROI, candidate.MaxROI, config)
+				if evalErr != nil {
+					return adaptiveCloseDecision{}, evalErr
+				}
+				if !possible {
+					return adaptiveCloseDecision{}, nil
+				}
 			}
-		} else {
-			// The ROI-only proof is only a performance optimization. If the
-			// synthetic full-minute environment cannot be built (for example a
-			// malformed legacy bar), fall back to the conservative high-resolution
-			// replay path instead of turning an optimization into a new hard-fail.
-			stableEnv = nil
 		}
+		// A failed synthetic environment always falls back to the original
+		// chronological full-intrabar evaluation; it must never fail closed.
 	}
 
 	provider, err := state.ensureProvider()
@@ -320,11 +371,13 @@ func (state *adaptiveRunState) evaluateROIClose(
 			tradeCouldResolve = possible
 		}
 
-		// Funding inside this second must be replayed before a potentially earlier
-		// trade close. If the ROI-only proof says the rule cannot pass anywhere in
-		// this second, no trade replay is necessary and funding can safely advance
-		// to the second close below.
-		if tradeCouldResolve && fundingInsideSecond {
+		// Preserve chronological ordering when both TP and SL are reachable
+		// inside the same second: the second close alone cannot tell which came
+		// first. Funding inside the second also requires trade-time ordering.
+		// For an unambiguous second, retain the existing 1s-first fast path.
+		tradesBeforeSecondClose := tradeCouldResolve && (fundingInsideSecond ||
+			(secondCandidate.StopPossible && secondCandidate.ProfitPossible))
+		if tradesBeforeSecondClose {
 			tradeDecision, tradeErr := state.evaluateTradeROIClose(ctx, provider, dataset, environment, bar, partialBeforeSecond, second, position, cash, config, rules, compiled, advanceFunding, evidence, stableEnv, stableCondition, profile)
 			if tradeErr != nil {
 				return adaptiveCloseDecision{}, tradeErr
@@ -344,6 +397,9 @@ func (state *adaptiveRunState) evaluateROIClose(
 			var rule Rule
 			var ok bool
 			if stableEnv != nil {
+				if profile.FormingClose {
+					updateFormingCloseEnvironment(stableEnv, second.Close)
+				}
 				stableEnv["ROI"] = closeROI
 				rule, ok, err = evaluateRules(rules, position.Side, stableEnv, compiled, true)
 			} else {
@@ -368,7 +424,7 @@ func (state *adaptiveRunState) evaluateROIClose(
 			}
 		}
 
-		if tradeCouldResolve && !fundingInsideSecond {
+		if tradeCouldResolve && !tradesBeforeSecondClose {
 			tradeDecision, tradeErr := state.evaluateTradeROIClose(ctx, provider, dataset, environment, bar, partialBeforeSecond, second, position, cash, config, rules, compiled, advanceFunding, evidence, stableEnv, stableCondition, profile)
 			if tradeErr != nil {
 				return adaptiveCloseDecision{}, tradeErr
@@ -381,17 +437,36 @@ func (state *adaptiveRunState) evaluateROIClose(
 	return adaptiveCloseDecision{}, nil
 }
 
-func hasFundingInRange(funding []Funding, start, end int64) bool {
-	for _, item := range funding {
-		if item.FundingTime < start {
-			continue
+// Verified public-data Trades and cached minute slices are normally already
+// sorted by time/ID. Sorting every sub-second list costs O(n log n) on the
+// same immutable data hundreds of thousands of times. Preserve the exact
+// legacy sorter when a test/alternate provider supplies out-of-order rows.
+func ensureChronologicalTrades(trades []historicalmarket.PublicDataTrade) {
+	// Direct field checks avoid reflect and struct copies from generic
+	// comparisons. Most production slices are already ordered.
+	for i := 1; i < len(trades); i++ {
+		previous, current := &trades[i-1], &trades[i]
+		if previous.TradeTime > current.TradeTime ||
+			(previous.TradeTime == current.TradeTime && previous.TradeID > current.TradeID) {
+			sort.Slice(trades, func(i, j int) bool {
+				if trades[i].TradeTime == trades[j].TradeTime {
+					return trades[i].TradeID < trades[j].TradeID
+				}
+				return trades[i].TradeTime < trades[j].TradeTime
+			})
+			return
 		}
-		if item.FundingTime > end {
-			return false
-		}
-		return true
 	}
-	return false
+}
+
+func hasFundingInRange(funding []Funding, start, end int64) bool {
+	// Funding timestamps are sorted in the historical dataset. A linear
+	// scan here used to repeat thousands of comparisons on every 1s candle
+	// during multi-year adaptive replay.
+	index := sort.Search(len(funding), func(i int) bool {
+		return funding[i].FundingTime >= start
+	})
+	return index < len(funding) && funding[index].FundingTime <= end
 }
 
 func (state *adaptiveRunState) evaluateTradeROIClose(
@@ -420,14 +495,17 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 	if err != nil {
 		return adaptiveCloseDecision{}, err
 	}
+	// A second that crosses BOTH ROI gates is chronologically ambiguous.
+	// An empty trade window cannot establish which gate happened first.
+	if len(trades) == 0 {
+		candidate := DetectROICandidate(position, Bar{Low: second.Low, High: second.High}, config)
+		if candidate.StopPossible && candidate.ProfitPossible {
+			return adaptiveCloseDecision{}, fmt.Errorf("ambiguous 1s ROI gates at %d: no chronological trades", second.OpenTime)
+		}
+	}
 	state.stats.TradeDrilldownSeconds++
 	state.evidence = append(state.evidence, evidence)
-	sort.Slice(trades, func(i, j int) bool {
-		if trades[i].TradeTime == trades[j].TradeTime {
-			return trades[i].TradeID < trades[j].TradeID
-		}
-		return trades[i].TradeTime < trades[j].TradeTime
-	})
+	ensureChronologicalTrades(trades)
 	partial := partialBeforeSecond
 	for _, trade := range trades {
 		if err := ctx.Err(); err != nil {
@@ -442,6 +520,7 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 		if trade.Price < second.Low || trade.Price > second.High {
 			return adaptiveCloseDecision{}, fmt.Errorf("trade price %.12f outside 1s range [%.12f, %.12f] at %d", trade.Price, second.Low, second.High, trade.TradeTime)
 		}
+		state.stats.TradeRowsVisited++
 		partial = appendTradeToPartialMinute(partial, minute, trade)
 		if advanceFunding != nil {
 			advanceFunding(trade.TradeTime, trade.Price)
@@ -454,14 +533,19 @@ func (state *adaptiveRunState) evaluateTradeROIClose(
 		if reason == "" {
 			continue
 		}
+		state.stats.TradeGatePasses++
 
 		condition := stableCondition
 		var rule Rule
 		var ok bool
-		if stableEnv != nil && profile.Eligible {
+		if stableEnv != nil && (profile.Eligible || profile.FormingClose) {
+			if profile.FormingClose {
+				updateFormingCloseEnvironment(stableEnv, trade.Price)
+			}
 			stableEnv["ROI"] = roi
 			rule, ok, err = evaluateRules(rules, position.Side, stableEnv, compiled, true)
 		} else {
+			state.stats.TradeEnvBuilds++
 			env, builtCondition, buildErr := environment.BuildIntrabar(trade.TradeTime, partial, position, cash, config)
 			if buildErr != nil {
 				if errors.Is(buildErr, ErrInsufficientHistoricalBars) {

@@ -11,6 +11,42 @@ import (
 	"time"
 )
 
+func TestAdaptiveArchiveDownloadTimeout(t *testing.T) {
+	for _, test := range []struct {
+		minutes int
+		want    time.Duration
+	}{
+		{0, 10 * time.Minute},
+		{-1, 10 * time.Minute},
+		{5, 5 * time.Minute},
+		{30, 30 * time.Minute},
+		{99, 60 * time.Minute},
+	} {
+		if got := adaptiveArchiveDownloadTimeout(test.minutes); got != test.want {
+			t.Fatalf("timeout for %d minutes = %v, want %v", test.minutes, got, test.want)
+		}
+	}
+}
+
+func TestAdaptiveArchiveCacheMaxBytes(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		gb   int
+		want int64
+	}{
+		{name: "missing", gb: 0, want: 10 << 30},
+		{name: "negative", gb: -1, want: 10 << 30},
+		{name: "custom", gb: 20, want: 20 << 30},
+		{name: "one", gb: 1, want: 1 << 30},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := adaptiveArchiveCacheMaxBytes(test.gb); got != test.want {
+				t.Fatalf("size for %d GiB = %d; want %d", test.gb, got, test.want)
+			}
+		})
+	}
+}
+
 func TestResolutionProviderSecondBarsUsesCompleteSparseCache(t *testing.T) {
 	setupRepositoryTest(t)
 	repo := NewRepository(nil)

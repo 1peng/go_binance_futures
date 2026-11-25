@@ -33,6 +33,9 @@ type historicalEnvironment struct {
 	intervalMillis           map[string]int64
 	standardOptimizations    bool
 	tickerStatsCache         *rollingTickerStats
+	intrabarTickerCache      intrabarTickerSnapshot
+	intrabarTickerAsOf       int64
+	intrabarTickerPartial    Bar
 	klinePriceCache          map[string]cachedKLinePrice
 	indicatorCache           map[string]cachedIndicatorValue
 	indicatorCacheable       map[string]bool
@@ -50,6 +53,12 @@ type historicalEnvironment struct {
 	indicatorTasksScratch    []indicatorTask
 	indicatorResultsScratch  []indicatorTaskResult
 	indicatorParallelScratch []int
+	// BT-2: cache completed-minute prefixes once per adaptive replay minute.
+	intrabarMinuteOpen int64
+	intrabarReady      bool
+	intrabarPrefixes   map[string]intrabarPrefix
+	intrabarOverlays   map[string]Bar
+	adaptiveOptimized  bool
 }
 
 func newHistoricalEnvironment(dataset Dataset, technologyJSON string) (*historicalEnvironment, error) {
@@ -124,13 +133,35 @@ func (builder *historicalEnvironment) Build(asOf int64, position *Position, cash
 // minute. Higher-interval current bars are reconstructed from completed 1m
 // bars plus this partial minute, so no future part of the current bar leaks in.
 func (builder *historicalEnvironment) BuildIntrabar(asOf int64, partialMinute Bar, position *Position, cash float64, config RunConfig) (map[string]interface{}, int, error) {
-	overlays, err := buildIntrabarOverlays(builder.dataset, partialMinute, asOf)
+	if !builder.adaptiveOptimized {
+		overlays, err := buildIntrabarOverlays(builder.dataset, partialMinute, asOf)
+		if err != nil {
+			return nil, 0, err
+		}
+		clone := *builder
+		clone.overlays = overlays
+		return clone.build(asOf, position, cash, config)
+	}
+	overlays, err := builder.cachedIntrabarOverlays(partialMinute, asOf)
 	if err != nil {
 		return nil, 0, err
 	}
-	clone := *builder
-	clone.overlays = overlays
-	return clone.build(asOf, position, cash, config)
+	// The minute-close rolling ticker cache belongs to a different partial
+	// bar and must not be used for the earlier intraminute price.
+	prevOverlays, prevTicker, prevMinuteAsOf := builder.overlays, builder.tickerStatsCache, builder.minuteCloseCurrentAsOf
+	builder.intrabarTickerCache.prepare(builder.dataset.Bars[BarSeriesKey(builder.dataset.Symbol, builder.dataset.ExecutionInterval)], partialMinute, asOf)
+	builder.intrabarTickerAsOf, builder.intrabarTickerPartial = asOf, partialMinute
+	prevConditionIndex, prevConditionAsOf, prevConditionReady := builder.marketConditionIndex, builder.marketConditionAsOf, builder.marketConditionReady
+	builder.overlays = overlays
+	builder.tickerStatsCache = nil
+	builder.minuteCloseCurrentAsOf = 0
+	env, condition, buildErr := builder.build(asOf, position, cash, config)
+	builder.overlays = prevOverlays
+	builder.tickerStatsCache = prevTicker
+	builder.minuteCloseCurrentAsOf = prevMinuteAsOf
+	builder.intrabarTickerAsOf = 0 // never expose an intraminute preview to minute-close evaluation
+	builder.marketConditionIndex, builder.marketConditionAsOf, builder.marketConditionReady = prevConditionIndex, prevConditionAsOf, prevConditionReady
+	return env, condition, buildErr
 }
 
 // BuildMinuteClose mirrors the live environment at a completed replay minute without
@@ -228,7 +259,9 @@ func (builder *historicalEnvironment) build(asOf int64, position *Position, cash
 		current = currentBars[0]
 	}
 	var targetStats map[string]interface{}
-	if builder.standardOptimizations && builder.tickerStatsCache != nil && builder.tickerStatsCache.asOf == asOf {
+	if builder.standardOptimizations && builder.adaptiveOptimized && builder.intrabarTickerAsOf == asOf {
+		targetStats = builder.intrabarTickerCache.values(builder.intrabarTickerPartial)
+	} else if builder.standardOptimizations && builder.tickerStatsCache != nil && builder.tickerStatsCache.asOf == asOf {
 		targetStats = builder.tickerStatsCache.values()
 	} else {
 		targetStats = builder.tickerStats(builder.dataset.Symbol, asOf)
@@ -762,6 +795,10 @@ func unrealizedPnL(p *Position, price float64) float64 {
 	}
 	return (price - p.EntryPrice) * math.Abs(p.Quantity)
 }
+
+// Replay ROI uses the observed execution-bar/trade price as a proxy for the
+// live mark price. Live can prefer Binance mark-price WS; these sources are not
+// fully equivalent until independently verified historical mark data is wired.
 func grossROI(p *Position, price float64, leverage int) float64 {
 	if p == nil || price <= 0 {
 		return 0

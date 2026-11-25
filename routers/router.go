@@ -11,6 +11,7 @@ func init() {
 
 	web.Router("/service/config", &controllers.IndexController{}, "get:GetServiceConfig;put:EditServiceConfig")                                 // 服务配置信息
 	web.Router("/futures/selectors/smart-local-v2", &controllers.LocalSelectorController{}, "get:SmartLocalV2")                                 // V4-3 本地确定性选币预览
+	web.Router("/futures/entry-diagnostics", &controllers.MainEntryDiagnosticsController{}, "get:Get")                                          // UF-4 Main readonly diagnostics
 	web.Router("/test-pusher", &controllers.IndexController{}, "post:TestPusher")                                                               // 测试推送
 	web.Router("/update-market-condition", &controllers.IndexController{}, "post:UpdateMarketCondition")                                        // 手动触发更新市场状态
 	web.Router("/update-market-condition/:taskId", &controllers.IndexController{}, "get:GetMarketConditionUpdateTask")                          // 查询市场状态更新进度
@@ -51,6 +52,9 @@ func init() {
 	web.Router("/agents/market-intelligence", &controllers.AgentMarketIntelligenceController{}, "get:Get")                        // V3-2 unified Market Intelligence query/replay
 	web.Router("/agents/market-intelligence/events", &controllers.AgentMarketIntelligenceController{}, "post:IngestEvents")
 	web.Router("/agents/historical-market/import", &controllers.AgentHistoricalMarketController{}, "post:Import")
+	web.Router("/agents/historical-market/1m-coverage", &controllers.AgentHistoricalMarketController{}, "get:Kline1mCoverage")
+	web.Router("/agents/historical-market/1m-repair", &controllers.AgentHistoricalMarketController{}, "post:Kline1mRepair")
+	web.Router("/agents/backtests/symbol-defaults", &controllers.AgentBacktestController{}, "get:SymbolDefaults")
 	web.Router("/agents/backtests/prefetch", &controllers.AgentBacktestController{}, "post:Prefetch")
 	web.Router("/agents/backtests/prefetch/:jobId", &controllers.AgentBacktestController{}, "get:PrefetchStatus")
 	web.Router("/agents/backtests/market-condition/backfill", &controllers.AgentBacktestController{}, "post:MarketConditionBackfill")
@@ -121,6 +125,23 @@ func init() {
 	web.Router("/test-strategy-results/:id", &controllers.TestStrategyResultController{}, "delete:Delete;get:Show")         // 删除某个测试策略结果和获取明细
 	web.Router("/test-strategy-results/test/:symbol", &controllers.TestStrategyResultController{}, "post:TestStrategyRule") // 测试策略结果的某个平仓测试是否符合条件
 
+	// CM-3: COIN-M local ledger read-only (not live wallet/trading).
+	web.Router("/coin-m/wallet", &controllers.CoinMQuantController{}, "get:GetWallet")
+	web.Router("/coin-m/runtime-status", &controllers.CoinMQuantController{}, "get:GetRuntimeSummary")
+	web.Router("/coin-m/positions", &controllers.CoinMQuantController{}, "get:ListPositions")
+	web.Router("/coin-m/positions/:id", &controllers.CoinMQuantController{}, "get:GetPositionDetail")
+	web.Router("/coin-m/orders", &controllers.CoinMQuantController{}, "get:ListOrders")
+	// CM-3: independent COIN-M configuration and templates only. No DAPI trade writes.
+	web.Router("/coin-m/symbols", &controllers.CoinMQuantController{}, "get:ListSymbols")
+	web.Router("/coin-m/symbols/batch", &controllers.CoinMQuantController{}, "put:BatchSymbols")
+	web.Router("/coin-m/symbols/enable/:flag", &controllers.CoinMQuantController{}, "put:EnableSymbols")
+	web.Router("/coin-m/symbols/:id", &controllers.CoinMQuantController{}, "get:GetSymbol;put:EditSymbol")
+	web.Router("/coin-m/symbols/:id/rule-test", &controllers.CoinMQuantController{}, "post:RuleTest")
+	web.Router("/coin-m/strategy-templates", &controllers.CoinMQuantController{}, "get:ListTemplates;post:CreateTemplate")
+	web.Router("/coin-m/strategy-templates/import", &controllers.CoinMQuantController{}, "post:ImportTemplate")
+	web.Router("/coin-m/strategy-templates/rule-test", &controllers.CoinMQuantController{}, "post:RuleTest")
+	web.Router("/coin-m/strategy-templates/:id", &controllers.CoinMQuantController{}, "get:GetTemplate;put:EditTemplate;delete:DeleteTemplate")
+
 	// 06-5: Spot-only local read models. Rebuild only recalculates cached
 	// position fields from verified fills; no Binance order mutations here.
 	web.Router("/spot-quant/positions", &controllers.SpotQuantAccountController{}, "get:Positions")
@@ -167,6 +188,9 @@ func init() {
 	web.Router("/orders/batch/delete", &controllers.OrderController{}, "post:DeleteFiltered")
 	web.Router("/orders/batch/preview", &controllers.OrderController{}, "post:BulkPreview")
 	web.Router("/orders/batch/apply", &controllers.OrderController{}, "post:BulkApply")
+	web.Router("/orders/performance", &controllers.OrderController{}, "get:Performance")      // UF-5: REST-verified, Main-only settled strategy performance
+	web.Router("/orders/summary", &controllers.OrderController{}, "get:Summary")              // UF-6 all-filter PnL once per filter
+	web.Router("/orders/anomalies", &controllers.OrderController{}, "get:Anomalies")          // UF-3 read-only anomalous managed orders, cycles and Agent proposals
 	web.Router("/orders", &controllers.OrderController{}, "get:Get;delete:DeleteAll")         // v23 Managed position cycle history
 	web.Router("/orders/:position_id/details", &controllers.OrderController{}, "get:Details") // child orders and immutable exchange Fills
 	web.Router("/orders/:id", &controllers.OrderController{}, "delete:Delete")                // exchange history remains immutable
@@ -184,7 +208,6 @@ func init() {
 	web.Router("/futures/lead/reconcile", &controllers.LeadController{}, "post:Reconcile")
 	web.Router("/futures/lead/positions", &controllers.LeadController{}, "get:Managed")
 	web.Router("/futures/lead/orders", &controllers.LeadController{}, "get:Managed")
-	web.Router("/futures/lead/events", &controllers.LeadController{}, "get:Events")
 	web.Router("/futures/lead/metrics", &controllers.LeadController{}, "get:Metrics")
 	web.Router("/futures/lead/symbols", &controllers.LeadController{}, "get:Symbols")
 	web.Router("/futures/account", &controllers.AccountController{}, "get:GetBinanceFuturesAccount")                                              // 获取合约账户信息
