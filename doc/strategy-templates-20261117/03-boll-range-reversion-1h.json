@@ -1,0 +1,86 @@
+{
+  "name": "布林带均值回归（1h 震荡，双边）",
+  "technology": {
+    "ma": [],
+    "ema": [],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [
+      {
+        "name": "boll_1h_144_2",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 144,
+        "std_dev_multiplier": 2.0
+      },
+      {
+        "name": "boll_1h_144_3",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 144,
+        "std_dev_multiplier": 2.5
+      }
+    ],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "long_band_revert",
+      "type": "long",
+      "code": "// 震荡过滤：ADX 低于 20，说明当前没有强趋势\nlet range_market = adx_1h_14.ADX[0] < 20;\n\n// 价格刺破 2σ 下轨后收回轨道内\nlet touch_low = kline_1h.Close[1] < boll_1h_144_2.Low[1] && kline_1h.Close[0] > boll_1h_144_2.Low[0];\n\n// 带宽度要在可交易区间：太窄没空间，太宽说明已经在走趋势\nlet bbw = (boll_1h_144_2.High[0] - boll_1h_144_2.Low[0]) / boll_1h_144_2.Mid[0] * 100;\nlet tradable = bbw >= 2 && bbw <= 8;\n\n// RSI 未进入强趋势区间\nlet rsi_ok = rsi_1h_14.Data[0] < 45;\n\nrange_market && touch_low && tradable && rsi_ok\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "short_band_revert",
+      "type": "short",
+      "code": "// 震荡过滤：ADX 低于 20\nlet range_market = adx_1h_14.ADX[0] < 20;\n\n// 价格刺破 2σ 上轨后回落到轨道内\nlet touch_high = kline_1h.Close[1] > boll_1h_144_2.High[1] && kline_1h.Close[0] < boll_1h_144_2.High[0];\n\n// 带宽度过滤\nlet bbw = (boll_1h_144_2.High[0] - boll_1h_144_2.Low[0]) / boll_1h_144_2.Mid[0] * 100;\nlet tradable = bbw >= 2 && bbw <= 8;\n\n// RSI 未进入强空区间\nlet rsi_ok = rsi_1h_14.Data[0] > 55;\n\nrange_market && touch_high && tradable && rsi_ok\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_long_band",
+      "type": "close_long",
+      "code": "// 止损：跌回 2.5σ 下轨之外，或亏损超过 1.5 倍 ATR\nlet stop_band = kline_1h.Close[0] < boll_1h_144_3.Low[0];\nlet stop_atr = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 1.5);\nlet hard_stop = ROI <= -8;\n\n// 止盈：回到中轨即离场\nlet take_mid = kline_1h.Close[0] > boll_1h_144_2.Mid[0];\n\nstop_band || stop_atr || hard_stop || take_mid\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_short_band",
+      "type": "close_short",
+      "code": "// 止损：涨破 2.5σ 上轨之外，或亏损超过 1.5 倍 ATR\nlet stop_band = kline_1h.Close[0] > boll_1h_144_3.High[0];\nlet stop_atr = float(Position.MarkPrice) > (float(Position.EntryPrice) + atr_1h_14.Data[0] * 1.5);\nlet hard_stop = ROI <= -8;\n\n// 止盈：回到中轨即离场\nlet take_mid = kline_1h.Close[0] < boll_1h_144_2.Mid[0];\n\nstop_band || stop_atr || hard_stop || take_mid\n",
+      "fullScreen": false,
+      "enable": true
+    }
+  ]
+}

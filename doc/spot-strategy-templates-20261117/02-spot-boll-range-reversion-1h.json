@@ -1,0 +1,70 @@
+{
+  "name": "现货·布林带下轨均值回归（1h 震荡低吸）",
+  "technology": {
+    "ma": [],
+    "ema": [],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [
+      {
+        "name": "boll_1h_144_2",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 144,
+        "std_dev_multiplier": 2.0
+      },
+      {
+        "name": "boll_1h_144_25",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 144,
+        "std_dev_multiplier": 2.5
+      }
+    ],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "spot_long_boll_lower_reclaim",
+      "type": "long",
+      "code": "// Range regime: no directional trend on the 1h chart\nlet no_trend = adx_1h_14.ADX[0] < 20;\n\n// Band width is tradable but not a trend expansion (1.5% - 8%)\nlet width = (boll_1h_144_2.High[0] - boll_1h_144_2.Low[0]) / boll_1h_144_2.Mid[0];\nlet band_ok = width > 0.015 && width < 0.08;\n\n// Previous bar pierced the 2 sigma lower band, current bar closes back inside\nlet pierced = kline_1h.Low[1] < boll_1h_144_2.Low[1] && kline_1h.Close[0] > boll_1h_144_2.Low[0];\n\n// Do not buy a free fall: hourly RSI must be basing, not collapsing\nlet not_crash = rsi_1h_14.Data[0] > 28 && rsi_1h_14.Data[0] < 50;\n\n// Trade only after the process has warmed up for 10 minutes\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nno_trend && band_ok && pierced && not_crash && warmed\n",
+      "enable": true
+    },
+    {
+      "name": "spot_close_boll_mean",
+      "type": "close_long",
+      "code": "// Mean reversion target: back to the middle band\nlet take_mid = float(Position.MarkPrice) >= boll_1h_144_2.Mid[0];\n\n// Extended target: close above the 2.5 sigma upper band\nlet take_upper = kline_1h.Close[0] > boll_1h_144_25.High[0];\n\n// Stop: 1.8x the 1h ATR below the entry cost\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 1.8);\n\n// Hard stop on unleveraged spot ROI\nlet hard_stop = ROI <= -5;\n\ntake_mid || take_upper || stop || hard_stop\n",
+      "enable": true
+    }
+  ]
+}

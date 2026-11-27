@@ -3,6 +3,8 @@ go_binance_futures
 db/coin.db-shm
 db/coin.db-wal
 db/coin.db
+# DB backups made before deployments (local only, never commit)
+db/*.bak*
 *.session.sql
 .vscode/
 /data/agent-skills/

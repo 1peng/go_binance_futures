@@ -1,0 +1,85 @@
+{
+  "name": "唐奇安突破追踪（1h 24 根 / 4h 55 根）",
+  "technology": {
+    "ma": [],
+    "ema": [],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [],
+    "kc": [],
+    "boll": [],
+    "donchian": [
+      {
+        "name": "donchian_1h_24",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 24
+      },
+      {
+        "name": "donchian_4h_55",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 55
+      }
+    ],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": [
+      {
+        "name": "supertrend_1h_10_3",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 10,
+        "multiplier": 3
+      }
+    ]
+  },
+  "strategy": [
+    {
+      "name": "short_donchian_break",
+      "type": "short",
+      "code": "// 1h 收盘跌破前 24 根 K 线的最低点（与上一根通道比较，避免当前 K 线包含自身）\nlet breakout = kline_1h.Close[0] < donchian_1h_24.Low[1];\n\n// 4h 处于下方结构：收盘低于 55 根中轨\nlet htf_down = kline_4h.Close[0] < donchian_4h_55.Mid[0];\n\n// 1h Supertrend 为空头，ADX 确认有趋势\nlet st_ok = supertrend_1h_10_3.Trend[0] == -1 && adx_4h_14.ADX[0] >= 20;\n\n// 启动满 10 分钟后再交易\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nbreakout && htf_down && st_ok && warmed\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "long_donchian_break",
+      "type": "long",
+      "code": "// 1h 收盘突破前 24 根 K 线的最高点\nlet breakout = kline_1h.Close[0] > donchian_1h_24.High[1];\n\n// 4h 处于上方结构：收盘高于 55 根中轨\nlet htf_up = kline_4h.Close[0] > donchian_4h_55.Mid[0];\n\n// 1h Supertrend 为多头，ADX 确认有趋势\nlet st_ok = supertrend_1h_10_3.Trend[0] == 1 && adx_4h_14.ADX[0] >= 20;\n\n// 启动满 10 分钟后再交易\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nbreakout && htf_up && st_ok && warmed\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_short_break",
+      "type": "close_short",
+      "code": "// 止损：价格反抽超过 2 倍 1h ATR\nlet stop = float(Position.MarkPrice) > (float(Position.EntryPrice) + atr_1h_14.Data[0] * 2);\n\n// 趋势跟踪离场：1h Supertrend 翻多即退出\nlet trend_flip = supertrend_1h_10_3.Trend[0] == 1;\n\n// 硬止损\nlet hard_stop = ROI <= -12;\n\nstop || trend_flip || hard_stop\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_long_break",
+      "type": "close_long",
+      "code": "// 止损：价格回落超过 2 倍 1h ATR\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 2);\n\n// 趋势跟踪离场：1h Supertrend 翻空即退出\nlet trend_flip = supertrend_1h_10_3.Trend[0] == -1;\n\n// 硬止损\nlet hard_stop = ROI <= -12;\n\nstop || trend_flip || hard_stop\n",
+      "fullScreen": false,
+      "enable": true
+    }
+  ]
+}

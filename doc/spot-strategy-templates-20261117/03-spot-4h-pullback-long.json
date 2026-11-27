@@ -1,0 +1,73 @@
+{
+  "name": "现货·4h 多头回踩 EMA20 做多（趋势跟随）",
+  "technology": {
+    "ma": [],
+    "ema": [
+      {
+        "name": "ema_4h_20",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 20
+      },
+      {
+        "name": "ema_4h_50",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 50
+      },
+      {
+        "name": "ema_1h_20",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 20
+      }
+    ],
+    "macd": [],
+    "adx": [],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      },
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "spot_long_4h_pullback",
+      "type": "long",
+      "code": "// 4h structure is bullish: EMA20 above EMA50 and price above EMA50\nlet bull = ema_4h_20.Data[0] > ema_4h_50.Data[0] && kline_4h.Close[0] > ema_4h_50.Data[0];\n\n// Within the last 4 bars the price dipped into the 4h EMA20 and closed back above it\nlet pullback = any((1..4), kline_4h.Low[#] <= ema_4h_20.Data[#]) && kline_4h.Close[0] > ema_4h_20.Data[0];\n\n// 4h momentum is healthy, neither weak nor euphoric\nlet rsi_ok = rsi_4h_14.Data[0] > 40 && rsi_4h_14.Data[0] < 70;\n\n// 1h confirms the bounce is in place\nlet hourly_up = kline_1h.Close[0] > ema_1h_20.Data[0] && rsi_1h_14.Data[0] > 45;\n\n// Trade only after the process has warmed up for 10 minutes\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nbull && pullback && rsi_ok && hourly_up && warmed\n",
+      "enable": true
+    },
+    {
+      "name": "spot_close_4h_trend",
+      "type": "close_long",
+      "code": "// Stop: 2x the 4h ATR below the entry cost\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_4h_14.Data[0] * 2);\n\n// Structure break: 4h close loses EMA50, the trend is no longer valid\nlet structure_break = kline_4h.Close[0] < ema_4h_50.Data[0];\n\n// Hard stop on unleveraged spot ROI\nlet hard_stop = ROI <= -6;\n\n// Take profit at 10% spot ROI\nlet take_roi = ROI >= 10;\n\nstop || structure_break || hard_stop || take_roi\n",
+      "enable": true
+    }
+  ]
+}

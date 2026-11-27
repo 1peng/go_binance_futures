@@ -1,0 +1,76 @@
+{
+  "name": "趋势回抽做空（4h 空头 + 1h 反抽失败）",
+  "technology": {
+    "ma": [],
+    "ema": [
+      {
+        "name": "ema_4h_20",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 20
+      },
+      {
+        "name": "ema_4h_50",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 50
+      },
+      {
+        "name": "ema_1h_20",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 20
+      }
+    ],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "short_pullback_fail",
+      "type": "short",
+      "code": "// 大级别空头结构：4h 收盘在 EMA50 下方，EMA20 < EMA50，ADX 显示空头动能占优\nlet trend_down = kline_4h.Close[0] < ema_4h_50.Data[0] && ema_4h_20.Data[0] < ema_4h_50.Data[0] && adx_4h_14.ADX[0] >= 25 && adx_4h_14.MinusDI[0] > adx_4h_14.PlusDI[0];\n\n// 1h 反抽站上 EMA20 后又收回其下方，判断反抽结束\nlet pullback_fail = kline_1h.Close[1] > ema_1h_20.Data[1] && kline_1h.Close[0] < ema_1h_20.Data[0];\n\n// 不追超卖区，也不在强反抽中进场\nlet rsi_ok = rsi_1h_14.Data[0] > 30 && rsi_1h_14.Data[0] < 65;\n\n// 启动满 10 分钟后再交易\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\ntrend_down && pullback_fail && rsi_ok && warmed\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_short_atr",
+      "type": "close_short",
+      "code": "// 止损：标记价反抽超过 2 倍 1h ATR\nlet stop = float(Position.MarkPrice) > (float(Position.EntryPrice) + atr_1h_14.Data[0] * 2);\n\n// 硬止损：亏损超过 12%\nlet hard_stop = ROI <= -12;\n\n// 止盈：浮盈达到 1.5 倍 ATR 且 1h 出现反向拉起（空头动能衰减）\nlet take_atr = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 1.5) && kline_1h.Close[0] > kline_1h.Close[1];\n\n// 落袋：收益率达到 8% 且出现 1h 阳线\nlet take_roi = ROI >= 8 && kline_1h.Close[0] > kline_1h.Open[0];\n\nstop || hard_stop || take_atr || take_roi\n",
+      "fullScreen": false,
+      "enable": true
+    }
+  ]
+}

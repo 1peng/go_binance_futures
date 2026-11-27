@@ -1,0 +1,76 @@
+{
+  "name": "现货·唐奇安突破追踪做多（1h 突破 + 4h 结构）",
+  "technology": {
+    "ma": [],
+    "ema": [],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [],
+    "donchian": [
+      {
+        "name": "donchian_1h_24",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 24
+      },
+      {
+        "name": "donchian_4h_55",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 55
+      }
+    ],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": [
+      {
+        "name": "supertrend_1h_10_3",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 10,
+        "multiplier": 3
+      }
+    ]
+  },
+  "strategy": [
+    {
+      "name": "spot_long_donchian_breakout",
+      "type": "long",
+      "code": "// 1h close breaks the previous 24 bar high (compare with [1] so the current bar is excluded)\nlet breakout = kline_1h.Close[0] > donchian_1h_24.High[1];\n\n// 4h structure supports the move: close above the 55 bar middle line\nlet htf_up = kline_4h.Close[0] > donchian_4h_55.Mid[0];\n\n// 1h Supertrend is bullish and ADX confirms a real trend\nlet st_ok = supertrend_1h_10_3.Trend[0] == 1 && adx_4h_14.ADX[0] >= 20;\n\n// Avoid chasing a blow-off candle\nlet not_overheated = rsi_1h_14.Data[0] < 78;\n\n// Trade only after the process has warmed up for 10 minutes\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nbreakout && htf_up && st_ok && not_overheated && warmed\n",
+      "enable": true
+    },
+    {
+      "name": "spot_close_donchian_breakout",
+      "type": "close_long",
+      "code": "// Stop: 2x the 1h ATR below the entry cost\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 2);\n\n// Trend exit: 1h Supertrend flips bearish\nlet trend_flip = supertrend_1h_10_3.Trend[0] == -1;\n\n// Hard stop on unleveraged spot ROI\nlet hard_stop = ROI <= -8;\n\n// Take profit at 12% spot ROI\nlet take_roi = ROI >= 12;\n\nstop || trend_flip || hard_stop || take_roi\n",
+      "enable": true
+    }
+  ]
+}

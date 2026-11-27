@@ -1,0 +1,75 @@
+{
+  "name": "现货·深度超卖回归做多（1d透视 + 1h收复）",
+  "technology": {
+    "ma": [],
+    "ema": [
+      {
+        "name": "ema_1h_20",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 20
+      }
+    ],
+    "macd": [],
+    "adx": [],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1d_14",
+        "enable": true,
+        "kline_interval": "1d",
+        "period": 14
+      },
+      {
+        "name": "rsi_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      },
+      {
+        "name": "rsi_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "kc": [
+      {
+        "name": "kc_1h_50_275",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 50,
+        "multiplier": 2.75
+      }
+    ],
+    "boll": [],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "spot_long_oversold_reclaim",
+      "type": "long",
+      "code": "// Daily or 4h is deeply oversold: the sell-off is stretched\nlet oversold = rsi_1d_14.Data[0] < 35 || rsi_4h_14.Data[0] < 32;\n\n// The 1h price pierced the Keltner 2.75 sigma lower band within the last 12 bars\nlet touched_low = any((2..12), kline_1h.Low[#] < kc_1h_50_275.Low[#]);\n\n// 1h closed back above EMA20 after being below it: the first reclaim\nlet reclaimed = kline_1h.Close[0] > ema_1h_20.Data[0] && kline_1h.Close[1] < ema_1h_20.Data[1];\n\n// Hourly momentum is recovering but not overheated\nlet rsi_ok = rsi_1h_14.Data[0] > 40 && rsi_1h_14.Data[0] < 68;\n\n// Turnover expands, bids are actually absorbing supply\nlet volume = kline_1h.Qps[0] > kline_1h.Qps[1];\n\n// Trade only after the process has warmed up for 10 minutes\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\noversold && touched_low && reclaimed && rsi_ok && volume && warmed\n",
+      "enable": true
+    },
+    {
+      "name": "spot_close_reclaim",
+      "type": "close_long",
+      "code": "// Stop: price falls 1.5x the 1h ATR below the entry cost\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 1.5);\n\n// Hard stop on unleveraged spot ROI\nlet hard_stop = ROI <= -6;\n\n// Take profit when price reclaims the 1h Keltner mid band\nlet take_band = kline_1h.Close[0] > kc_1h_50_275.Mid[0];\n\n// Take profit at 8% spot ROI if the current 1h bar turns red\nlet take_roi = ROI >= 8 && kline_1h.Close[0] < kline_1h.Close[1];\n\nstop || hard_stop || take_band || take_roi\n",
+      "enable": true
+    }
+  ]
+}

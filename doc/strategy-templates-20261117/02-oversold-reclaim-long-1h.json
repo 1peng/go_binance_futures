@@ -1,0 +1,78 @@
+{
+  "name": "超卖回归做多（日线超卖 + 1h 通道回归）",
+  "technology": {
+    "ma": [],
+    "ema": [
+      {
+        "name": "ema_1h_20",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 20
+      }
+    ],
+    "macd": [],
+    "adx": [],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_1d_14",
+        "enable": true,
+        "kline_interval": "1d",
+        "period": 14
+      },
+      {
+        "name": "rsi_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "kc": [
+      {
+        "name": "kc_1h_50_2",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 50,
+        "multiplier": 2.75
+      },
+      {
+        "name": "kc_1h_50_3",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 50,
+        "multiplier": 3.75
+      }
+    ],
+    "boll": [],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_1h_14",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 14
+      }
+    ],
+    "supertrend": []
+  },
+  "strategy": [
+    {
+      "name": "long_oversold_reclaim",
+      "type": "long",
+      "code": "// 日线或 4h 深度超卖，说明下跌已经过度延伸\nlet oversold = rsi_1d_14.Data[0] < 30 || rsi_4h_14.Data[0] < 28;\n\n// 近 12 根 1h K 线内曾跌破窄通道(2.75σ)下轨，形成超跌\nlet touched_low = any((2..12), kline_1h.Low[#] < kc_1h_50_2.Low[#]);\n\n// 当前 1h 收盘重新站上窄通道中轨，并且是阳线\nlet reclaimed = kline_1h.Close[1] < kc_1h_50_2.Mid[1] && kline_1h.Close[0] > kc_1h_50_2.Mid[0] && kline_1h.Close[0] > kline_1h.Open[0];\n\n// 成交额放大，确认有资金承接\nlet volume = kline_1h.Qps[0] > kline_1h.Qps[1];\n\n// 启动满 10 分钟后再交易\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\noversold && touched_low && reclaimed && volume && warmed\n",
+      "fullScreen": false,
+      "enable": true
+    },
+    {
+      "name": "close_long_atr",
+      "type": "close_long",
+      "code": "// 止损：标记价低于成本 1.5 倍 1h ATR\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_1h_14.Data[0] * 1.5);\n\n// 硬止损：亏损超过 10%\nlet hard_stop = ROI <= -10;\n\n// 止盈：反弹回到宽通道(3.75σ)中轨上方，视为修复完成\nlet take_band = kline_1h.Close[0] > kc_1h_50_3.Mid[0];\n\n// 落袋：收益率达到 6% 且 1h 转为阴线\nlet take_roi = ROI >= 6 && kline_1h.Close[0] < kline_1h.Close[1];\n\nstop || hard_stop || take_band || take_roi\n",
+      "fullScreen": false,
+      "enable": true
+    }
+  ]
+}

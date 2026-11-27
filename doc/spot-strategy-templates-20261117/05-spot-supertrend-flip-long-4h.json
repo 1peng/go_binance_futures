@@ -1,0 +1,76 @@
+{
+  "name": "现货·4h Supertrend 翻多趋势跟随",
+  "technology": {
+    "ma": [],
+    "ema": [
+      {
+        "name": "ema_1h_20",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 20
+      },
+      {
+        "name": "ema_1h_50",
+        "enable": true,
+        "kline_interval": "1h",
+        "period": 50
+      }
+    ],
+    "macd": [],
+    "adx": [
+      {
+        "name": "adx_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "mfi": [],
+    "obv": [],
+    "cci": [],
+    "roc": [],
+    "kdj": [],
+    "rsi": [
+      {
+        "name": "rsi_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "kc": [],
+    "boll": [],
+    "donchian": [],
+    "atr": [
+      {
+        "name": "atr_4h_14",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 14
+      }
+    ],
+    "supertrend": [
+      {
+        "name": "supertrend_4h_10_3",
+        "enable": true,
+        "kline_interval": "4h",
+        "period": 10,
+        "multiplier": 3
+      }
+    ]
+  },
+  "strategy": [
+    {
+      "name": "spot_long_supertrend_flip",
+      "type": "long",
+      "code": "// 4h Supertrend just flipped from bearish to bullish\nlet flip = supertrend_4h_10_3.Trend[0] == 1 && supertrend_4h_10_3.Trend[1] == -1;\n\n// 1h trend already aligns upward: price above EMA20 and EMA20 above EMA50\nlet hourly_trend = kline_1h.Close[0] > ema_1h_20.Data[0] && ema_1h_20.Data[0] > ema_1h_50.Data[0];\n\n// 4h momentum supports the flip without being overheated\nlet rsi_ok = rsi_4h_14.Data[0] > 42 && rsi_4h_14.Data[0] < 72;\n\n// ADX confirms the new direction has traction\nlet trend_ok = adx_4h_14.ADX[0] >= 18;\n\n// Trade only after the process has warmed up for 10 minutes\nlet warmed = (NowTime - SystemStartTime) / 1000 > 600;\n\nflip && hourly_trend && rsi_ok && trend_ok && warmed\n",
+      "enable": true
+    },
+    {
+      "name": "spot_close_supertrend",
+      "type": "close_long",
+      "code": "// Trend exit: 4h Supertrend flips bearish again\nlet flip_back = supertrend_4h_10_3.Trend[0] == -1;\n\n// Stop: 2x the 4h ATR below the entry cost\nlet stop = float(Position.MarkPrice) < (float(Position.EntryPrice) - atr_4h_14.Data[0] * 2);\n\n// Hard stop on unleveraged spot ROI\nlet hard_stop = ROI <= -8;\n\n// Take profit at 12% spot ROI\nlet take_roi = ROI >= 12;\n\nflip_back || stop || hard_stop || take_roi\n",
+      "enable": true
+    }
+  ]
+}
