@@ -1125,6 +1125,27 @@ func TestSyncDatabaseInitializesAndIsIdempotent(t *testing.T) {
 	if err != nil || version.Version != 28 {
 		t.Fatalf("v28 config version=%+v err=%v", version, err)
 	}
+
+	// v29: consecutive-loss pause auto-resume columns, additive ORM schema only.
+	// Existing installations must be backfilled to the 48h default.
+	if err := SyncDatabase(29); err != nil {
+		t.Fatalf("v29 risk resume schema migration: %v", err)
+	}
+	var riskColumns int
+	if err := o.Raw("SELECT COUNT(*) FROM pragma_table_info('config') WHERE name IN ('future_risk_resume_hours','future_risk_paused_at')").QueryRow(&riskColumns); err != nil || riskColumns != 2 {
+		t.Fatalf("missing v29 risk resume columns count=%d err=%v", riskColumns, err)
+	}
+	var resumeHours int
+	if err := o.Raw("SELECT future_risk_resume_hours FROM config WHERE id=1").QueryRow(&resumeHours); err != nil || resumeHours != 48 {
+		t.Fatalf("v29 risk resume hours=%d err=%v", resumeHours, err)
+	}
+	if err := SyncDatabase(29); err != nil {
+		t.Fatalf("v29 idempotent sync: %v", err)
+	}
+	version, err = utils.GetSystemConfig()
+	if err != nil || version.Version != 29 {
+		t.Fatalf("v29 config version=%+v err=%v", version, err)
+	}
 	// Every schema bump must advance this test's highest checked version.
 	if version.Version != appversion.DatabaseSchemaVersion {
 		t.Fatalf("migration test ends at v%d, binary requires v%d", version.Version, appversion.DatabaseSchemaVersion)

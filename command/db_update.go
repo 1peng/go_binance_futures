@@ -379,6 +379,11 @@ func UpdateDatabase(oldVersion int64, newVersion int64) error {
 			return fmt.Errorf("migrate v27 independent COIN-M schema: %w", err)
 		}
 	}
+	if oldVersion < 29 && newVersion >= 29 {
+		if err := ensureV29RiskResumeColumns(o); err != nil {
+			return fmt.Errorf("migrate v29 risk resume columns: %w", err)
+		}
+	}
 	to, err := o.Begin()
 	if err != nil {
 		logs.Error("begin transaction error:", err)

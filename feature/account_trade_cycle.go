@@ -185,6 +185,10 @@ func StartTrade(systemConfig *models.Config) {
 	if systemConfig == nil {
 		return
 	}
+	// Re-arm a circuit-breaker pause before any entry gate is evaluated. The
+	// scheduler reloads the authoritative config from the DB every tick, so the
+	// mutated struct is only a local convenience for this cycle.
+	systemConfig = MaybeAutoResumeRiskPause(systemConfig)
 	enabled := systemConfig.FutureEnable == 1
 	if !enabled {
 		// Main loop may be completely idle while OFF, so publish the

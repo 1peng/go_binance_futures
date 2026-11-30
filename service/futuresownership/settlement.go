@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"strings"
+	"time"
 
 	"go_binance_futures/models"
 
@@ -354,6 +355,12 @@ func applySettledRisk(tx orm.TxOrmer, netSign int) error {
 			updates["future_allow_long"] = 0
 			updates["future_allow_short"] = 0
 			updates["future_test"] = 1
+			// Stamp the pause start so the scheduler can re-arm after the
+			// configured cooldown instead of waiting for a manual toggle.
+			if cfg.FutureRiskPausedAt <= 0 {
+				cfg.FutureRiskPausedAt = time.Now().UnixMilli()
+			}
+			updates["future_risk_paused_at"] = cfg.FutureRiskPausedAt
 		}
 		updates["settlement_consecutive_losses"] = cfg.SettlementConsecutiveLosses
 	}

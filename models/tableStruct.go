@@ -70,6 +70,11 @@ type Config struct {
 	MarketConditionIsAuto         int     `orm:"column(market_condition_is_auto)" json:"market_condition_is_auto"`                                // 0:手动 1:自动
 	FutureTestAutoTradeCountLimit int     `orm:"column(future_test_auto_trade_count_limit)" json:"future_test_auto_trade_count_limit"`            // 测试交易与真实交易自动切换的连续盈利次数限制，为0则不启用
 	FutureTestFeeRate             float64 `orm:"column(future_test_fee_rate);digits(12);decimals(8);default(0.0005)" json:"future_test_fee_rate"` // 测试策略单边手续费率，例如 0.0005 = 0.05%
+	// Risk-pause auto resume: after the consecutive-loss circuit breaker turns
+	// both direction switches off, re-enable them once this many hours passed.
+	// 0 disables auto resume (manual re-arm only), matching legacy behavior.
+	FutureRiskResumeHours int   `orm:"column(future_risk_resume_hours);default(48)" json:"future_risk_resume_hours"`
+	FutureRiskPausedAt    int64 `orm:"column(future_risk_paused_at);default(0)" json:"future_risk_paused_at"` // epoch ms when the circuit breaker fired
 }
 
 // 切记需要注册model后才能使用
