@@ -79,7 +79,7 @@ func CoinMNeedsRuntime(db orm.Ormer) (bool, error) {
 	if rows > 0 {
 		return true, nil
 	}
-	if err = db.Raw("SELECT COUNT(*) FROM coin_m_managed_orders WHERE status IN ('PENDING_SUBMIT','UNKNOWN','NEW','PARTIALLY_FILLED','ACTIVE','AWAITING_FILLS','TRIGGERED','PENDING_CANCEL') OR (intent!='PROTECT' AND status='FILLED' AND filled_contracts > (SELECT COALESCE(SUM(contracts),0) FROM coin_m_trade_fills WHERE order_id=coin_m_managed_orders.id))").QueryRow(&rows); err != nil {
+	if err = db.Raw("SELECT COUNT(*) FROM coin_m_managed_orders WHERE (" + coinMUnsettledPredicate + ") AND position_id NOT IN (SELECT id FROM coin_m_managed_positions WHERE status='MANUAL')").QueryRow(&rows); err != nil {
 		return false, err
 	}
 	return rows > 0, nil
@@ -87,9 +87,18 @@ func CoinMNeedsRuntime(db orm.Ormer) (bool, error) {
 
 var coinMOrderColumns = "id,position_id,symbol,position_side,intent,side,order_type,client_order_id,COALESCE(exchange_order_id,'') AS exchange_order_id,requested_contracts,filled_contracts,status,created_at,updated_at"
 
+// coinMUnsettledPredicate matches orders the runtime must still reconcile.
+// The FILLED-with-missing-fills branch compares the recorded fills against the
+// requested contracts: an order acknowledged as FILLED whose fill rows were
+// lost (for example to a SQLite write conflict) keeps filled_contracts at 0,
+// so comparing filled_contracts against the fills sum (0 > 0) never retriggers
+// recovery and the position stays stuck in PENDING_OPEN without stop protection.
+const coinMUnsettledPredicate = "status IN ('PENDING_SUBMIT','UNKNOWN','NEW','PARTIALLY_FILLED','ACTIVE','AWAITING_FILLS','TRIGGERED','PENDING_CANCEL')" +
+	" OR (intent!='PROTECT' AND status='FILLED' AND (SELECT COALESCE(SUM(contracts),0) FROM coin_m_trade_fills WHERE order_id=coin_m_managed_orders.id) < requested_contracts)"
+
 func (r *CoinMRunner) unsettled() ([]models.CoinMManagedOrder, error) {
 	list := make([]models.CoinMManagedOrder, 0)
-	_, err := r.db.Raw("SELECT " + coinMOrderColumns + " FROM coin_m_managed_orders WHERE status IN ('PENDING_SUBMIT','UNKNOWN','NEW','PARTIALLY_FILLED','ACTIVE','AWAITING_FILLS','TRIGGERED','PENDING_CANCEL') OR (intent!='PROTECT' AND status='FILLED' AND filled_contracts > (SELECT COALESCE(SUM(contracts),0) FROM coin_m_trade_fills WHERE order_id=coin_m_managed_orders.id)) ORDER BY id LIMIT 101").QueryRows(&list)
+	_, err := r.db.Raw("SELECT " + coinMOrderColumns + " FROM coin_m_managed_orders WHERE (" + coinMUnsettledPredicate + ") AND position_id NOT IN (SELECT id FROM coin_m_managed_positions WHERE status='MANUAL') ORDER BY id LIMIT 101").QueryRows(&list)
 	if err != nil {
 		return nil, err
 	}

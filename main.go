@@ -188,7 +188,7 @@ func setDriver(d string) {
 	switch d {
 	case "sqlite":
 		orm.RegisterDriver(d, orm.DRSqlite)
-		orm.RegisterDataBase("default", "sqlite3", dbPath) // WAL 模式允许多个读操作和写操作并发进行，而不会互相阻塞，busy_timeout 参数来增加 SQLite 在遇到锁定时的等待时间
+		orm.RegisterDataBase("default", "sqlite3", sqliteDSN(dbPath))
 	case "mysql":
 		orm.RegisterDriver(d, orm.DRMySQL)
 		connectTimeout := databaseDuration("connect_timeout_seconds", 5*time.Second)
@@ -210,8 +210,18 @@ func setDriver(d string) {
 		orm.RegisterDataBase("default", "postgres", "user="+username+" password="+password+" host="+host+" port="+port+" dbname="+dbname+" sslmode=disable")
 	default:
 		orm.RegisterDriver(d, orm.DRSqlite)
-		orm.RegisterDataBase("default", "sqlite3", dbPath)
+		orm.RegisterDataBase("default", "sqlite3", sqliteDSN(dbPath))
 	}
+}
+
+// sqliteDSN appends connection pragmas. A non-zero busy_timeout makes writers
+// wait for the WAL write lock instead of failing immediately with
+// "database is locked", which used to drop a fill event mid-reconciliation.
+func sqliteDSN(path string) string {
+	if strings.Contains(path, "?") {
+		return path + "&_busy_timeout=10000"
+	}
+	return path + "?_busy_timeout=10000"
 }
 
 func databaseInt(name string, fallback int) int {
