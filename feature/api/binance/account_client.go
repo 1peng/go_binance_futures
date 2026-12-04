@@ -207,6 +207,24 @@ func (a *AccountClient) ListAccountTradesByOrderIDContext(ctx context.Context, s
 		return service.Do(ctx, opts...)
 	})
 }
+
+// ListAccountTradesByWindowContext lists official account trades for one
+// symbol inside a time window. Needed to identify a closing execution that
+// never entered the local ledger (manual/external close). Credential-scoped.
+func (a *AccountClient) ListAccountTradesByWindowContext(ctx context.Context, symbol string, startTime, endTime, fromID int64, limit int) ([]*futures.AccountTrade, error) {
+	if strings.TrimSpace(symbol) == "" || startTime <= 0 || endTime < startTime || limit < 1 || limit > 1000 {
+		return nil, fmt.Errorf("invalid account trade window lookup")
+	}
+	return doAccountSigned(a, ctx, futuresSignedReadRecvWindow, func(client *futures.Client, ctx context.Context, opts ...futures.RequestOption) ([]*futures.AccountTrade, error) {
+		service := client.NewListAccountTradeService().Symbol(symbol).
+			StartTime(startTime).EndTime(endTime).Limit(limit)
+		if fromID > 0 {
+			service = service.FromID(fromID)
+		}
+		return service.Do(ctx, opts...)
+	})
+}
+
 func (a *AccountClient) GetOrderByOrderID(ctx context.Context, symbol string, id int64) (*futures.Order, error) {
 	return doAccountSigned(a, ctx, futuresSignedReadRecvWindow, func(c *futures.Client, ctx context.Context, o ...futures.RequestOption) (*futures.Order, error) {
 		return c.NewGetOrderService().Symbol(symbol).OrderID(id).Do(ctx, o...)

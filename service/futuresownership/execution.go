@@ -454,6 +454,13 @@ type OrderTradeReader interface {
 	ListAccountTrades(context.Context, string, int64, int64, int) ([]*futures.AccountTrade, error)
 }
 
+// OrderWindowTradeReader lists official trades by symbol and time window.
+// It is optional: brokers that cannot serve it simply disable closed-cycle
+// adoption of external closing executions.
+type OrderWindowTradeReader interface {
+	ListAccountTradesByWindow(context.Context, string, int64, int64, int64, int) ([]*futures.AccountTrade, error)
+}
+
 // Compile-time guarantee: both main and Lead BinanceOrderBroker use the
 // account-scoped REST trade source; unsupported broker types fail closed.
 var _ OrderTradeReader = BinanceOrderBroker{}
@@ -587,6 +594,15 @@ func (b BinanceOrderBroker) ListAccountTrades(ctx context.Context, symbol string
 		return b.Account.ListAccountTradesByOrderIDContext(ctx, symbol, orderID, fromID, limit)
 	}
 	return binance.ListAccountTradesByOrderIDContext(ctx, symbol, orderID, fromID, limit)
+}
+
+// ListAccountTradesByWindow uses the bound client's credentials and Binance's
+// signed read budget; Lead never falls back to main on errors.
+func (b BinanceOrderBroker) ListAccountTradesByWindow(ctx context.Context, symbol string, startTime, endTime, fromID int64, limit int) ([]*futures.AccountTrade, error) {
+	if b.Account != nil {
+		return b.Account.ListAccountTradesByWindowContext(ctx, symbol, startTime, endTime, fromID, limit)
+	}
+	return binance.ListAccountTradesByWindowContext(ctx, symbol, startTime, endTime, fromID, limit)
 }
 
 func (b BinanceOrderBroker) createOwned(ctx context.Context, p binance.OwnedOrderParams) (*futures.CreateOrderResponse, error) {

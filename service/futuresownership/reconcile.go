@@ -478,6 +478,19 @@ func (r Reconciler) reconcileClosedCycleFills(ctx context.Context, pos models.Fu
 	if len(orders) == 0 {
 		return fmt.Errorf("closed cycle has no linked orders")
 	}
+	// A close execution recorded outside this process (manual or external)
+	// never enters the ledger on its own; adopt it from official userTrades so
+	// the cycle can settle instead of alarming forever. Adoption is a no-op
+	// whenever a close order with execution volume already exists.
+	if adopted, adoptErr := r.adoptExternalCloseExecution(ctx, pos); adoptErr != nil {
+		return fmt.Errorf("adopt external close execution: %w", adoptErr)
+	} else if adopted {
+		orders = nil
+		if _, err = orm.NewOrm().QueryTable(new(models.FuturesManagedOrder)).
+			Filter("account_id", account).Filter("position_id", pos.ID).OrderBy("id").All(&orders); err != nil {
+			return err
+		}
+	}
 	for _, order := range orders {
 		if order.Owner != pos.Owner || order.Symbol != pos.Symbol || order.PositionSide != pos.PositionSide {
 			return fmt.Errorf("closed-cycle order identity mismatch: %s", order.ClientOrderID)

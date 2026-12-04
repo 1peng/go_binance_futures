@@ -681,6 +681,23 @@ func ListAccountTradesByOrderIDContext(ctx context.Context, symbol string, order
 	})
 }
 
+// ListAccountTradesByWindowContext lists official account trades for one
+// symbol inside a time window; used to identify closing executions that never
+// reached the local managed ledger.
+func ListAccountTradesByWindowContext(ctx context.Context, symbol string, startTime, endTime, fromID int64, limit int) ([]*futures.AccountTrade, error) {
+	if strings.TrimSpace(symbol) == "" || startTime <= 0 || endTime < startTime || limit < 1 || limit > 1000 {
+		return nil, fmt.Errorf("invalid account trade window lookup")
+	}
+	return doFuturesSigned(ctx, futuresSignedReadRecvWindow, func(client *futures.Client, ctx context.Context, opts ...futures.RequestOption) ([]*futures.AccountTrade, error) {
+		service := client.NewListAccountTradeService().Symbol(symbol).
+			StartTime(startTime).EndTime(endTime).Limit(limit)
+		if fromID > 0 {
+			service = service.FromID(fromID)
+		}
+		return service.Do(ctx, opts...)
+	})
+}
+
 func GetOrderByOrderID(ctx context.Context, symbol string, orderID int64) (*futures.Order, error) {
 	return doFuturesSigned(ctx, futuresSignedReadRecvWindow, func(client *futures.Client, ctx context.Context, opts ...futures.RequestOption) (*futures.Order, error) {
 		return client.NewGetOrderService().Symbol(symbol).OrderID(orderID).Do(ctx, opts...)
