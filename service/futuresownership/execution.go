@@ -428,6 +428,8 @@ func ownerAPISource(owner string) string {
 		return "funding_rate"
 	case OwnerAgentTrade:
 		return "agent_trade"
+	case OwnerManual:
+		return "manual"
 	default:
 		return "managed_trade"
 	}

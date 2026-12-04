@@ -37,7 +37,7 @@ func (s Service) nowMillis() int64 {
 func normalizeOwner(value string) (string, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	switch value {
-	case OwnerAutoStrategy, OwnerNewCoinRush, OwnerNoticeAutoOrder, OwnerFundingRate, OwnerAgentTrade:
+	case OwnerAutoStrategy, OwnerNewCoinRush, OwnerNoticeAutoOrder, OwnerFundingRate, OwnerAgentTrade, OwnerManual:
 		return value, nil
 	default:
 		return "", fmt.Errorf("unsupported futures owner %q", value)

@@ -569,7 +569,9 @@ func (r Reconciler) ReconcileAll(ctx context.Context) ([]ReconcileSummary, error
 	if err := r.validateBoundAccount(); err != nil {
 		return nil, err
 	}
-	owners := []string{OwnerAutoStrategy, OwnerNewCoinRush, OwnerNoticeAutoOrder, OwnerFundingRate, OwnerAgentTrade}
+	// OwnerManual is reconciled too, so an externally opened bookkeeping
+	// cycle is detected as closed once the exchange position disappears.
+	owners := []string{OwnerAutoStrategy, OwnerNewCoinRush, OwnerNoticeAutoOrder, OwnerFundingRate, OwnerAgentTrade, OwnerManual}
 	accountID, err := r.Ownership.accountID()
 	if err != nil {
 		return nil, err

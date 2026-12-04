@@ -39,7 +39,7 @@ type ManualClaimInput struct {
 // or proposal lifecycle and must not be claimed through a generic dialog.
 func manualClaimOwner(value string) (string, error) {
 	switch strings.TrimSpace(value) {
-	case OwnerAutoStrategy, OwnerNewCoinRush, OwnerFundingRate:
+	case OwnerAutoStrategy, OwnerNewCoinRush, OwnerFundingRate, OwnerManual:
 		return value, nil
 	default:
 		return "", fmt.Errorf("owner cannot be manually assigned from this page")

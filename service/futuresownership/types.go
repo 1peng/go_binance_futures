@@ -6,6 +6,11 @@ const (
 	OwnerNoticeAutoOrder = "notice_auto_order"
 	OwnerFundingRate     = "funding_rate"
 	OwnerAgentTrade      = "agent_trade"
+	// OwnerManual is bookkeeping only: no strategy loop scans it, it never
+	// opens or closes on its own, and it never moves the loss-streak risk
+	// counters. It still occupies the symbol/side slot so an automatic entry
+	// can never merge with a hand-opened position.
+	OwnerManual = "manual"
 )
 
 const (
