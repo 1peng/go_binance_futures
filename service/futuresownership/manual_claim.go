@@ -11,6 +11,7 @@ import (
 	"go_binance_futures/models"
 
 	"github.com/beego/beego/v2/client/orm"
+	"github.com/beego/beego/v2/core/logs"
 )
 
 // These sentinel errors have stable meanings for the UI. Do not expose
@@ -116,10 +117,21 @@ func (r Reconciler) ManualClaimPosition(ctx context.Context, input ManualClaimIn
 	}
 	// The service takes the shared ownership mutation lock and a database
 	// transaction. Recheck ALL owners and unresolved orders in that transaction.
-	return r.Ownership.claimVerifiedManualPosition(ctx, ManualClaimInput{
+	claimed, err := r.Ownership.claimVerifiedManualPosition(ctx, ManualClaimInput{
 		Symbol: symbol, PositionSide: side, Owner: owner, Quantity: input.Quantity,
 		ExpectedAccountQty: actual, Reason: input.Reason, Operator: input.Operator,
 	}, entryPrice)
+	if err != nil {
+		return models.FuturesManagedPosition{}, err
+	}
+	// Best effort: attach the official opening trades so the claimed cycle can
+	// be settled later. A missing history must never roll back a claim that
+	// already verified the live exchange position.
+	if err := r.BackfillClaimedFills(ctx, claimed); err != nil {
+		logs.Warning("manual claim booked without verified opening fills:",
+			" position=", claimed.ID, " symbol=", claimed.Symbol, " err=", err)
+	}
+	return claimed, nil
 }
 
 // ManualClaims returns the latest immutable repair audits for the current

@@ -143,3 +143,26 @@ func TestExternalCandidatesSkipsManagedSides(t *testing.T) {
 		t.Fatalf("candidate filter wrong: %+v", list)
 	}
 }
+
+// The existing UI "manual repair" dialog must produce a cycle that can be
+// settled later, so the official opening fills are attached on claim.
+func TestManualClaimBackfillsOpeningFills(t *testing.T) {
+	prepareOwnershipDB(t)
+	s := testService()
+	r := externalReconciler(s, 1, 100, externalTradeRow(1, 5001, "BUY", "1", "100"))
+	pos, err := r.ManualClaimPosition(context.Background(), ManualClaimInput{
+		Symbol: "BTCUSDT", PositionSide: "LONG", Owner: OwnerManual,
+		Quantity: 1, ExpectedAccountQty: 1, Reason: "手动开的仓补录测试", Operator: "tester",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fills int
+	if err := orm.NewOrm().Raw("SELECT COUNT(*) FROM futures_trade_fills WHERE position_id=?", pos.ID).QueryRow(&fills); err != nil || fills != 1 {
+		t.Fatalf("opening fills not attached on claim: %d err=%v", fills, err)
+	}
+	var orders int
+	if err := orm.NewOrm().Raw("SELECT COUNT(*) FROM futures_managed_orders WHERE position_id=? AND intent='open' AND status='filled'", pos.ID).QueryRow(&orders); err != nil || orders != 1 {
+		t.Fatalf("opening order not attached on claim: %d err=%v", orders, err)
+	}
+}

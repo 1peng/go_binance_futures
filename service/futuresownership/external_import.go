@@ -421,31 +421,10 @@ func (r Reconciler) bookExternalOpen(ctx context.Context, owner, symbol, side st
 	if err != nil {
 		return 0, "", err
 	}
-	positionID := position.ID
-	for _, t := range recovered.trades {
-		fill := models.FuturesTradeFill{
-			Market: tradefills.MarketUSDM, AccountID: "main", Symbol: symbol,
-			OrderID: t.orderID, TradeID: t.tradeID, PositionSide: side,
-			Qty: decimal.NewFromFloat(t.qty).String(), Price: decimal.NewFromFloat(t.price).String(),
-			Commission:      decimal.NewFromFloat(t.commission).String(),
-			CommissionAsset: t.asset, RealizedPnL: decimal.NewFromFloat(t.pnl).String(),
-			PnLAsset: "USDT", TradeTime: t.time, RESTVerified: true,
-		}
-		fill.PositionID = &positionID
-		if err := tradefills.Insert(orm.NewOrm(), fill); err != nil {
-			return 0, "", err
-		}
-		// An orphan fill may already exist without ownership; bind it to the
-		// cycle instead of leaving a second unattributed row behind.
-		if _, err := orm.NewOrm().Raw(
-			`UPDATE futures_trade_fills SET position_id=?, client_order_id=?, intent=?, position_side=?
-			 WHERE market=? AND account_id='main' AND symbol=? AND order_id=? AND trade_id=?
-			   AND (position_id IS NULL OR position_id=0)`,
-			positionID, clientID, IntentOpen, side,
-			tradefills.MarketUSDM, symbol, t.orderID, t.tradeID).Exec(); err != nil {
-			return 0, "", err
-		}
+	if err := r.attachOpeningFills(ctx, position, sourceRef, clientID, recovered); err != nil {
+		return 0, "", err
 	}
+	positionID := position.ID
 	now := r.Ownership.nowMillis()
 	if _, err := orm.NewOrm().Raw(
 		`UPDATE futures_managed_positions SET source_ref=?, settlement_status='open',
@@ -455,4 +434,86 @@ func (r Reconciler) bookExternalOpen(ctx context.Context, owner, symbol, side st
 		return 0, "", err
 	}
 	return positionID, sourceRef, nil
+}
+
+// attachOpeningFills records the official opening trades of a cycle that was
+// created outside the normal submit path (manual claim or external import).
+// The ledger keeps one aggregated open order so the existing "one active cycle
+// per symbol/side" invariant stays intact.
+func (r Reconciler) attachOpeningFills(ctx context.Context, position models.FuturesManagedPosition, sourceRef, clientID string, recovered recoveredOpen) error {
+	if len(recovered.trades) == 0 {
+		return nil
+	}
+	var existing int
+	if err := orm.NewOrm().Raw("SELECT COUNT(*) FROM futures_managed_orders WHERE client_order_id=?",
+		clientID).QueryRow(&existing); err != nil {
+		return err
+	}
+	qty := decimal.NewFromFloat(recovered.qty).String()
+	if existing == 0 {
+		if _, err := orm.NewOrm().Raw(
+			`INSERT INTO futures_managed_orders(account_id,owner,symbol,position_side,intent,client_order_id,
+			 exchange_order_id,requested_qty,filled_qty,order_type,status,source_ref,created_at,updated_at,
+			 last_reconciled_at,position_id)
+			 VALUES(?,?,?,?,'open',?,?,?,?,'MARKET','filled',?,?,?,?,?)`,
+			position.AccountID, position.Owner, position.Symbol, position.PositionSide,
+			clientID, recovered.orders[0].ExchangeOrderID, qty, qty,
+			sourceRef, recovered.trades[0].time, r.Ownership.nowMillis(), r.Ownership.nowMillis(), position.ID).Exec(); err != nil {
+			return err
+		}
+	} else if _, err := orm.NewOrm().Raw(
+		`UPDATE futures_managed_orders SET exchange_order_id=?, requested_qty=?, filled_qty=?,
+		 status='filled', source_ref=?, position_id=?, updated_at=? WHERE client_order_id=?`,
+		recovered.orders[0].ExchangeOrderID, qty, qty, sourceRef, position.ID,
+		r.Ownership.nowMillis(), clientID).Exec(); err != nil {
+		return err
+	}
+	for _, t := range recovered.trades {
+		fill := models.FuturesTradeFill{
+			Market: tradefills.MarketUSDM, AccountID: position.AccountID, Symbol: position.Symbol,
+			OrderID: t.orderID, TradeID: t.tradeID, PositionSide: position.PositionSide,
+			Qty: decimal.NewFromFloat(t.qty).String(), Price: decimal.NewFromFloat(t.price).String(),
+			Commission:      decimal.NewFromFloat(t.commission).String(),
+			CommissionAsset: t.asset, RealizedPnL: decimal.NewFromFloat(t.pnl).String(),
+			PnLAsset: "USDT", TradeTime: t.time, RESTVerified: true,
+		}
+		pid := position.ID
+		fill.PositionID = &pid
+		if err := tradefills.Insert(orm.NewOrm(), fill); err != nil {
+			return err
+		}
+		// An orphan fill may already exist without ownership; bind it to the
+		// cycle instead of leaving a second unattributed row behind.
+		if _, err := orm.NewOrm().Raw(
+			`UPDATE futures_trade_fills SET position_id=?, client_order_id=?, intent=?, position_side=?
+			 WHERE market=? AND account_id=? AND symbol=? AND order_id=? AND trade_id=?
+			   AND (position_id IS NULL OR position_id=0)`,
+			position.ID, clientID, IntentOpen, position.PositionSide,
+			tradefills.MarketUSDM, position.AccountID, position.Symbol, t.orderID, t.tradeID).Exec(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BackfillClaimedFills reconstructs the opening trades of a cycle claimed from
+// the UI. It is best effort: a missing history must never roll back a claim
+// that already verified the exchange position.
+func (r Reconciler) BackfillClaimedFills(ctx context.Context, position models.FuturesManagedPosition) error {
+	reader, err := r.boundReader()
+	if err != nil {
+		return err
+	}
+	now := r.Ownership.nowMillis()
+	recovered, err := reconstructOpenTrades(ctx, reader, position.Symbol, position.PositionSide,
+		position.ManagedQty, now-14*86400_000, now)
+	if err != nil {
+		return err
+	}
+	sourceRef := position.SourceRef
+	if sourceRef == "" {
+		sourceRef = fmt.Sprintf("external_open:%s:%d", position.Symbol, now)
+	}
+	clientID := fmt.Sprintf("extm_claim_%d", position.ID)
+	return r.attachOpeningFills(ctx, position, sourceRef, clientID, recovered)
 }

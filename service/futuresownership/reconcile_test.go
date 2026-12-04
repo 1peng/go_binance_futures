@@ -22,6 +22,10 @@ type fakeAccountPositionSource struct {
 func (f fakeAccountPositionSource) Positions(context.Context) ([]AccountPosition, error) {
 	return f.positions, f.err
 }
+func (f fakeAccountPositionSource) FreshPositions(context.Context) ([]AccountPosition, error) {
+	return f.positions, f.err
+}
+
 func (f fakeAccountPositionSource) FreshPositionSide(_ context.Context, symbol, side string) (AccountPosition, error) {
 	if f.err != nil {
 		return AccountPosition{}, f.err
