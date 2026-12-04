@@ -217,11 +217,21 @@ func setDriver(d string) {
 // sqliteDSN appends connection pragmas. A non-zero busy_timeout makes writers
 // wait for the WAL write lock instead of failing immediately with
 // "database is locked", which used to drop a fill event mid-reconciliation.
+// An existing _busy_timeout in the configured DSN is replaced, never duplicated.
 func sqliteDSN(path string) string {
-	if strings.Contains(path, "?") {
-		return path + "&_busy_timeout=10000"
+	const key = "_busy_timeout="
+	want := key + "10000"
+	if idx := strings.Index(path, key); idx >= 0 {
+		end := strings.IndexAny(path[idx:], "&")
+		if end < 0 {
+			return path[:idx] + want
+		}
+		return path[:idx] + want + path[idx+end:]
 	}
-	return path + "?_busy_timeout=10000"
+	if strings.Contains(path, "?") {
+		return path + "&" + want
+	}
+	return path + "?" + want
 }
 
 func databaseInt(name string, fallback int) int {
