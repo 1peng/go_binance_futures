@@ -3,6 +3,7 @@ package routers
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/beego/beego/v2/server/web"
@@ -25,6 +26,7 @@ func TestUF6RereviewAllOrderRoutesRegisteredAndProtected(t *testing.T) {
 		{"legacy_history", "/orders", http.StatusUnauthorized},
 		{"legacy_detail", "/orders/123/details", http.StatusUnauthorized},
 		{"UF4_entry_diagnostics", "/futures/entry-diagnostics", http.StatusUnauthorized},
+		{"external_open_candidates", "/orders/external-open/candidates", http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -35,5 +37,19 @@ func TestUF6RereviewAllOrderRoutesRegisteredAndProtected(t *testing.T) {
 				t.Fatalf("GET %s expected HTTP %d, got HTTP %d: %s", tc.path, tc.want, rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+// The external-open write routes are POST-only and must stay behind JWT.
+func TestExternalOpenPostRoutesRegisteredAndProtected(t *testing.T) {
+	for _, path := range []string{"/orders/external-open/preview", "/orders/external-open/apply"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+		rec := httptest.NewRecorder()
+		web.BeeApp.Handlers.ServeHTTP(rec, req)
+		// The controller answers 401 in the JSON envelope; either layer is fine
+		// as long as an anonymous caller can never reach the write path.
+		if rec.Code != http.StatusUnauthorized && !strings.Contains(rec.Body.String(), "unauthorized") {
+			t.Fatalf("POST %s not protected, got HTTP %d: %s", path, rec.Code, rec.Body.String())
+		}
 	}
 }

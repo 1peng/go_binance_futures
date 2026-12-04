@@ -188,12 +188,15 @@ func init() {
 	web.Router("/orders/batch/delete", &controllers.OrderController{}, "post:DeleteFiltered")
 	web.Router("/orders/batch/preview", &controllers.OrderController{}, "post:BulkPreview")
 	web.Router("/orders/batch/apply", &controllers.OrderController{}, "post:BulkApply")
-	web.Router("/orders/performance", &controllers.OrderController{}, "get:Performance")      // UF-5: REST-verified, Main-only settled strategy performance
-	web.Router("/orders/summary", &controllers.OrderController{}, "get:Summary")              // UF-6 all-filter PnL once per filter
-	web.Router("/orders/anomalies", &controllers.OrderController{}, "get:Anomalies")          // UF-3 read-only anomalous managed orders, cycles and Agent proposals
-	web.Router("/orders", &controllers.OrderController{}, "get:Get;delete:DeleteAll")         // v23 Managed position cycle history
-	web.Router("/orders/:position_id/details", &controllers.OrderController{}, "get:Details") // child orders and immutable exchange Fills
-	web.Router("/orders/:id", &controllers.OrderController{}, "delete:Delete")                // exchange history remains immutable
+	web.Router("/orders/performance", &controllers.OrderController{}, "get:Performance")                    // UF-5: REST-verified, Main-only settled strategy performance
+	web.Router("/orders/external-open/candidates", &controllers.ExternalOpenController{}, "get:Candidates") // 未托管真实持仓扫描（只读）
+	web.Router("/orders/external-open/preview", &controllers.ExternalOpenController{}, "post:Preview")      // 外部开仓补录干跑（不写库）
+	web.Router("/orders/external-open/apply", &controllers.ExternalOpenController{}, "post:Apply")          // 外部开仓补录写库（仅账本）
+	web.Router("/orders/summary", &controllers.OrderController{}, "get:Summary")                            // UF-6 all-filter PnL once per filter
+	web.Router("/orders/anomalies", &controllers.OrderController{}, "get:Anomalies")                        // UF-3 read-only anomalous managed orders, cycles and Agent proposals
+	web.Router("/orders", &controllers.OrderController{}, "get:Get;delete:DeleteAll")                       // v23 Managed position cycle history
+	web.Router("/orders/:position_id/details", &controllers.OrderController{}, "get:Details")               // child orders and immutable exchange Fills
+	web.Router("/orders/:id", &controllers.OrderController{}, "delete:Delete")                              // exchange history remains immutable
 	web.Router("/config", &controllers.ConfigController{}, "get:Get;put:Edit")
 	web.Router("/config/restart", &controllers.ConfigController{}, "post:Restart") // manual re-exec; JWT required, no PM2 command
 
