@@ -1,22 +1,84 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把一个手动/外部开出来的真实仓位，补录成本地的托管周期（默认 owner=manual）。
+"""把一个手动/外部开出来的真实仓位，补录成本地的托管周期账本。
 
-为什么需要：策略只认自己记过账的周期，手动开的仓在本地是“未托管持仓”，
-策略永远不会替你平，也不会出现在成交/绩效数据里。这个脚本只做**记账**：
-读交易所官方 positionRisk + userTrades，反推出当前这笔仓位的开仓成交，
-写成本地 position / order / fills。它不下单、不平仓、不改交易所任何状态。
+================================ 它做什么 ================================
+策略只认自己记过账的周期。你在 App/网页/别的工具手动开的仓，本地是“未托管持仓”：
+策略不会替你平，也不进成交与绩效数据。这个脚本只做**记账**：
+    1. 读 GET /fapi/v2/positionRisk?symbol= 确认真实持仓（数量、开仓均价、杠杆）
+    2. 读 GET /fapi/v1/userTrades 的成交，从最新往前累计有符号数量，
+       停在“累计量 == 当前持仓量”的那一刻，得到这一段开仓成交
+    3. 写一行 futures_managed_positions + 每个交易所订单一行 futures_managed_orders
+       + 每笔成交一行 futures_trade_fills（rest_verified=1）
+它**不下单、不平仓、不挂止盈止损、不改交易所任何状态**。删掉本地这几行就等于撤回。
 
-owner=manual 的含义：
-    - 没有任何策略循环扫描它，不会被止盈止损自动平掉
-    - 不参与连亏熔断、不占策略名额上限
-    - 但对账仍在跑：你以后平掉这仓，下一分钟自动识别为 closed 并结算入账
-    - 会占用该 symbol/side 的托管名额，防止策略再开一笔同向仓把持仓混在一起
+================================ 必填参数 ================================
+  symbol                 交易对，不带下划线，例如 BTCUSDT / ETHUSDT（脚本自动转大写）
 
-用法:
-    python3 scripts/import_external_open.py BTCUSDT --side SHORT               # 干跑
-    python3 scripts/import_external_open.py BTCUSDT --side SHORT --apply       # 写库
-    python3 scripts/import_external_open.py ETHUSDT --side LONG --owner manual --days 21 --apply
+  --side LONG|SHORT      **必填**。这是持仓方向，不是下单方向。
+                         SHORT 的反推逻辑是：SELL 计正（开仓）、BUY 计负（平仓）；
+                         LONG 相反。填错会直接报“累计量对不上”而中止。
+
+================================ 可选参数 ================================
+  --owner NAME           这笔仓在账本里归谁，默认 manual。可选：
+                         manual            只记账：不被任何策略扫描、不自动开平、
+                                           不占连亏熔断名额；但你平仓后会自动结算入账
+                         auto_strategy     交给主策略托管：会自动补止盈止损、按策略止损平掉，
+                                           结算会影响连亏/缩放计数
+                         new_coin_rush     新币策略托管（同 auto_strategy 的托管语义）
+                         funding_rate      资金费策略托管
+                         notice_auto_order 通知自动下单托管
+                         （agent_trade 故意不开放：那是 agent 提案专用通道）
+
+  --days N               往前回溯多少天找开仓成交，默认 14。
+                         开仓超过 N 天会因“累计量对不上”中止，此时加大 N 重试。
+                         userTrades 单窗口上限 7 天，脚本内部按 6 天切片 + fromId 翻页。
+
+  --apply                真正写库。**不加就是干跑**：只打印将写入的持仓与开仓订单，
+                         一行都不落库。建议永远先干跑看一眼。
+
+================================ 退出与拒绝条件 ================================
+以下情况脚本主动中止、绝不写库（都是为了防止账本被污染）：
+  - 本地已有同 symbol + 同方向的活动周期（active/suspended/reconcile_required）
+    → 拒绝重复记账，提示已有周期 ID
+  - 交易所当前没有该方向持仓（数量为 0）
+  - 回溯窗口内的成交累计量 ≠ 交易所持仓量（开仓太早 / 有转账 / 有 ADL）
+  - 反推均价与交易所 entryPrice 偏差 > 0.5%（只告警，不中止）
+
+================================ 写库细节（幂等） ================================
+  - 新周期：status=active、settlement_status=open（这样以后平仓才会被判 closed 并结算）、
+    source_ref=external_open:<SYMBOL>:<开仓毫秒>
+  - 订单：若账本里已有同一 exchange_order_id（例如提交成功但建仓失败的孤儿单），
+    复用它并把 position_id 指过来，不造重复行；否则新建 client_order_id=extm_<orderId后8位>_<hash6>
+  - 成交：按主键 (market,account_id,symbol,order_id,trade_id) ON CONFLICT 回填归属，
+    已存在的孤儿成交不会被插成两条
+
+================================ 已知限制 ================================
+  - 只支持 **U 本位合约**（fapi.binance.com，market='USDM'）。币本位还没做：
+    要用得先加 --kind coinm（换 dapi.binance.com、写 coin_m_* 表、张数/手续费口径不同）
+  - 只做“整段开仓”：不处理部分平仓后剩余仓位的归属，也认不出同一方向多次建仓的批次
+  - /orders/performance 页硬编码 owner='auto_strategy'，所以 manual 周期不会出现在绩效页
+
+================================ 用法 ================================
+  cd /Users/wangyipeng/Work/go_binance_futures        # 必须在项目根，脚本靠它找 conf/app.conf
+
+  # 1) 干跑：只看会写入什么
+  python3 scripts/import_external_open.py BTCUSDT --side SHORT
+
+  # 2) 确认无误后写库（记账，不归策略）
+  python3 scripts/import_external_open.py BTCUSDT --side SHORT --apply
+
+  # 3) 回溯 21 天 + 交给主策略托管
+  python3 scripts/import_external_open.py ETHUSDT --side LONG --days 21 --owner auto_strategy --apply
+
+  # 4) 写库后核对
+  sqlite3 db/coin.db "select id,owner,symbol,position_side,managed_qty,entry_price,status,
+                      settlement_status from futures_managed_positions order by id desc limit 3;"
+
+  # 5) 撤回（只删本地记账，交易所仓位不受影响）
+  sqlite3 db/coin.db "delete from futures_trade_fills where position_id=<ID>;
+                      delete from futures_managed_orders where position_id=<ID>;
+                      delete from futures_managed_positions where id=<ID>;"
 """
 import argparse
 import hashlib
@@ -112,12 +174,25 @@ def reconstruct_cycle(trades, side, live_qty):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="把外部开仓补录为本地托管周期")
-    ap.add_argument("symbol")
-    ap.add_argument("--side", required=True, choices=["LONG", "SHORT"])
-    ap.add_argument("--owner", default="manual", choices=ALLOWED_OWNERS)
-    ap.add_argument("--days", type=int, default=14, help="向前回溯天数，默认 14")
-    ap.add_argument("--apply", action="store_true", help="实际写库（默认干跑）")
+    ap = argparse.ArgumentParser(
+        description="把外部/手动开出的真实仓位，补录成本地托管周期账本（只记账，不下单不平仓）。"
+                    "完整参数说明见本文件顶部注释。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="示例:\n"
+               "  干跑    python3 scripts/import_external_open.py BTCUSDT --side SHORT\n"
+               "  写库    python3 scripts/import_external_open.py BTCUSDT --side SHORT --apply\n"
+               "  托管    python3 scripts/import_external_open.py ETHUSDT --side LONG --owner auto_strategy --apply\n"
+               "\n只在 U 本位生效；币本位（COIN-M）暂不支持。")
+    ap.add_argument("symbol", help="交易对，例如 BTCUSDT")
+    ap.add_argument("--side", required=True, choices=["LONG", "SHORT"],
+                    help="持仓方向（不是下单方向）：LONG 多 / SHORT 空")
+    ap.add_argument("--owner", default="manual", choices=ALLOWED_OWNERS,
+                    help="账本归属，默认 manual（只记账、不会被策略开平）；"
+                         "auto_strategy/new_coin_rush/funding_rate/notice_auto_order 会交给对应策略托管")
+    ap.add_argument("--days", type=int, default=14,
+                    help="往前回溯多少天找开仓成交，默认 14；开仓更早时报“累计量对不上”就加大它")
+    ap.add_argument("--apply", action="store_true",
+                    help="真正写库；不加则只干跑打印，不落任何数据")
     args = ap.parse_args()
 
     symbol = args.symbol.upper().strip()
