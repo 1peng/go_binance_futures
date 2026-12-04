@@ -162,7 +162,7 @@ func signedCoinMJSON(ctx context.Context, method, path string, values url.Values
 		return errors.New("nil COIN-M request context")
 	}
 	switch path {
-	case "/dapi/v1/userTrades", "/dapi/v1/algoOrder", "/dapi/v1/openAlgoOrders":
+	case "/dapi/v1/userTrades", "/dapi/v1/algoOrder", "/dapi/v1/openAlgoOrders", "/dapi/v1/positionRisk":
 	default:
 		return errors.New("COIN-M signed endpoint not allowlisted")
 	}

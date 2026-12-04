@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"go_binance_futures/models"
 	"go_binance_futures/service/agenttrade"
+	"go_binance_futures/service/coinmledger"
 	futuresownership "go_binance_futures/service/futuresownership"
 	"go_binance_futures/utils"
 
@@ -183,12 +185,31 @@ func (ctrl *AgentTradeController) Ownership() {
 	data := map[string]any{"positions": positions, "orders": orders, "manual_adjustments": audits}
 	overview, overviewErr := futuresownership.DefaultReconciler().PositionOverview(ctx)
 	if overviewErr == nil {
-		data["account_positions"] = overview
+		data["account_positions"] = append(overview, coinmOwnershipRows(ctx)...)
 	} else {
 		data["account_positions"] = []any{}
 		data["account_error"] = overviewErr.Error()
 	}
 	ctrl.Ctx.Resp(map[string]any{"code": 200, "data": data, "msg": "success"})
+}
+
+// coinmOwnershipRows surfaces COIN-M positions in the same table so the page
+// can offer the same repair action. Failures degrade to an empty list.
+func coinmOwnershipRows(ctx context.Context) []futuresownership.AccountPositionOwnership {
+	list, err := coinmledger.DefaultService().Candidates(ctx)
+	if err != nil {
+		logs.Warning("coin-m ownership rows unavailable: ", err)
+		return nil
+	}
+	out := make([]futuresownership.AccountPositionOwnership, 0, len(list))
+	for _, row := range list {
+		out = append(out, futuresownership.AccountPositionOwnership{
+			Symbol: row.Symbol, PositionSide: row.PositionSide, AccountQty: row.Quantity,
+			Owner: row.Owner, ManagedQty: row.ManagedQty, ManagedStatus: row.ManagedState,
+			SourceRef: "coinm",
+		})
+	}
+	return out
 }
 
 // manualClaimErrorCode returns only documented reason codes to the browser.
@@ -203,6 +224,24 @@ func manualClaimErrorCode(err error) string {
 		return "manual_claim_duplicate_exchange_position"
 	case errors.Is(err, futuresownership.ErrManualInvalidEntryPrice):
 		return "manual_claim_invalid_entry_price"
+	default:
+		return "manual_claim_rejected"
+	}
+}
+
+// coinmClaimErrorCode keeps exchange details out of API responses.
+func coinmClaimErrorCode(err error) string {
+	switch {
+	case errors.Is(err, coinmledger.ErrAlreadyManaged):
+		return "manual_claim_already_managed"
+	case errors.Is(err, coinmledger.ErrPositionNotFound):
+		return "manual_claim_position_not_found"
+	case errors.Is(err, coinmledger.ErrQuantityChanged):
+		return "manual_claim_account_quantity_changed"
+	case errors.Is(err, coinmledger.ErrQuantityMismatch):
+		return "manual_claim_quantity_mismatch"
+	case errors.Is(err, coinmledger.ErrNoTrades):
+		return "manual_claim_no_trades"
 	default:
 		return "manual_claim_rejected"
 	}
@@ -240,6 +279,21 @@ func (ctrl *AgentTradeController) ManualClaimOwnership() {
 		return
 	}
 	request.Operator = strings.TrimSpace(username)
+	// COIN-M positions live in their own tables and are booked with status
+	// MANUAL so no strategy runner ever manages them.
+	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(request.Symbol)), "_PERP") {
+		plan, coinmErr := coinmledger.DefaultService().Import(ctrl.Ctx.Request.Context(), coinmledger.Request{
+			Symbol: request.Symbol, PositionSide: request.PositionSide, Days: 14, Apply: true,
+			ExpectedQty: request.ExpectedAccountQty, Reason: request.Reason, Operator: request.Operator,
+		})
+		if coinmErr != nil {
+			logs.Warning("coin-m manual ownership claim rejected: ", coinmErr)
+			ctrl.Ctx.Resp(utils.ResJson(400, nil, coinmClaimErrorCode(coinmErr)))
+			return
+		}
+		ctrl.Ctx.Resp(map[string]any{"code": 200, "data": plan, "msg": "success"})
+		return
+	}
 	position, err := futuresownership.DefaultReconciler().ManualClaimPosition(ctrl.Ctx.Request.Context(), request)
 	if err != nil {
 		logs.Warning("manual ownership claim rejected: ", err)
