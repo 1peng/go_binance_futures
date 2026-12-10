@@ -106,9 +106,33 @@ func (r Reconciler) adoptExternalCloseExecution(ctx context.Context, pos models.
 	// is covered, then require an exact match. A partial external close leaves
 	// the cycle unexplained, so it is never adopted as if it were complete.
 	orderIDs, groups := groupTradesByOrder(candidates)
-	chosen := make([]string, 0, len(orderIDs))
-	total := new(big.Rat)
+
+	// The window intentionally overlaps neighbouring cycles, so a close that
+	// already belongs to another managed cycle can appear here. Those orders
+	// must be dropped before the volume comparison: counting them would make
+	// the opening volume unmatchable and block adoption forever.
+	usable := make([]string, 0, len(orderIDs))
 	for _, orderID := range orderIDs {
+		idNum, err := strconv.ParseInt(orderID, 10, 64)
+		if err != nil || idNum <= 0 {
+			continue
+		}
+		consumed, err := orderBoundElsewhere(o, account, pos.Symbol, pos.ID, orderID)
+		if err != nil {
+			return false, err
+		}
+		if consumed {
+			continue
+		}
+		usable = append(usable, orderID)
+	}
+	if len(usable) == 0 {
+		return false, nil
+	}
+
+	chosen := make([]string, 0, len(usable))
+	total := new(big.Rat)
+	for _, orderID := range usable {
 		for _, trade := range groups[orderID] {
 			qty, ok := new(big.Rat).SetString(strings.TrimSpace(trade.Quantity))
 			if !ok || qty.Sign() <= 0 {
@@ -128,32 +152,9 @@ func (r Reconciler) adoptExternalCloseExecution(ctx context.Context, pos models.
 		return false, nil
 	}
 
-	// No candidate order may already be bound to another managed cycle or
-	// attached to another position's fills.
-	for _, orderID := range chosen {
-		idNum, err := strconv.ParseInt(orderID, 10, 64)
-		if err != nil || idNum <= 0 {
-			return false, nil
-		}
-		var bound int64
-		if err := o.Raw(`SELECT COUNT(*) FROM futures_managed_orders WHERE account_id=? AND symbol=?
-            AND position_id IS NOT NULL AND position_id<>? AND (exchange_order_id=? OR actual_order_id=?)`,
-			account, pos.Symbol, pos.ID, orderID, orderID).QueryRow(&bound); err != nil {
-			return false, err
-		}
-		if bound > 0 {
-			return false, nil
-		}
-		var attached int64
-		if err := o.Raw(`SELECT COUNT(*) FROM futures_trade_fills WHERE market='USDM' AND account_id=?
-            AND symbol=? AND order_id=? AND position_id IS NOT NULL AND position_id<>?`,
-			account, pos.Symbol, orderID, pos.ID).QueryRow(&attached); err != nil {
-			return false, err
-		}
-		if attached > 0 {
-			return false, nil
-		}
-	}
+	// Everything below this point is already filtered by orderBoundElsewhere,
+	// so no candidate can be bound to another managed cycle or attached to
+	// another position's fills.
 
 	sourceRef := ""
 	for _, order := range orders {
@@ -220,6 +221,27 @@ func (r Reconciler) adoptExternalCloseExecution(ctx context.Context, pos models.
 		" position_side=", pos.PositionSide, " exchange_orders=", strings.Join(chosen, ","),
 		" closed_qty=", openingQty.FloatString(12))
 	return true, nil
+}
+
+// orderBoundElsewhere reports whether an exchange order was already absorbed by
+// another managed cycle, either as a recorded order or as attributed fills.
+func orderBoundElsewhere(o orm.Ormer, account, symbol string, posID int64, orderID string) (bool, error) {
+	var bound int64
+	if err := o.Raw(`SELECT COUNT(*) FROM futures_managed_orders WHERE account_id=? AND symbol=?
+        AND position_id IS NOT NULL AND position_id<>? AND (exchange_order_id=? OR actual_order_id=?)`,
+		account, symbol, posID, orderID, orderID).QueryRow(&bound); err != nil {
+		return false, err
+	}
+	if bound > 0 {
+		return true, nil
+	}
+	var attached int64
+	if err := o.Raw(`SELECT COUNT(*) FROM futures_trade_fills WHERE market='USDM' AND account_id=?
+        AND symbol=? AND order_id=? AND position_id IS NOT NULL AND position_id<>?`,
+		account, symbol, orderID, posID).QueryRow(&attached); err != nil {
+		return false, err
+	}
+	return attached > 0, nil
 }
 
 func ensureAdoptedClientIDFree(o orm.QueryExecutor, account, clientID, orderID string) error {

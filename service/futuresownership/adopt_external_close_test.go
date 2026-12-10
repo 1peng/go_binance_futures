@@ -194,3 +194,47 @@ func TestAdoptExternalCloseExecutionSkipsAgentTradeOwner(t *testing.T) {
 		t.Fatalf("agent_trade cycles keep their own lifecycle, adopted=%v err=%v", adopted, err)
 	}
 }
+
+// A close that belongs to the neighbouring cycle falls inside the widened
+// window. It must be dropped from the candidate set instead of inflating the
+// volume, otherwise adoption is blocked forever with candidate > opening.
+func TestAdoptExternalCloseExecutionIgnoresNeighbourCycleClose(t *testing.T) {
+	prepareOwnershipDB(t)
+	pos := seedClosedCycle(t, "LONG", 2)
+
+	neighbour := models.FuturesManagedPosition{
+		AccountID: "main", Owner: OwnerAutoStrategy, Symbol: "BTCUSDT", PositionSide: "LONG",
+		Status: PositionClosed, CreatedAt: adoptBaseMs - 10_000, UpdatedAt: adoptBaseMs,
+		ClosedAt: adoptBaseMs, SettlementStatus: "settled",
+	}
+	neighbourID, err := orm.NewOrm().Insert(&neighbour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	neighbourClose := models.FuturesManagedOrder{
+		AccountID: "main", Owner: OwnerAutoStrategy, Symbol: "BTCUSDT", PositionSide: "LONG",
+		Intent: IntentClose, ClientOrderID: "adopt_900111", ExchangeOrderID: "900111",
+		PositionID: &neighbourID, RequestedQty: 1, FilledQty: 1,
+		OrderType: "MARKET", Status: OrderFilled, CreatedAt: adoptBaseMs - 8_000, UpdatedAt: adoptBaseMs,
+	}
+	if _, err := orm.NewOrm().Insert(&neighbourClose); err != nil {
+		t.Fatal(err)
+	}
+
+	trades := closeTrades(900111, futures.SideTypeSell, "LONG", 1, 1, adoptBaseMs-8_000)
+	trades = append(trades, closeTrades(900222, futures.SideTypeSell, "LONG", 1, 2, adoptBaseMs+3_500_000)...)
+	r := adoptReconciler(testService(), &windowBroker{trades: trades})
+
+	adopted, err := r.adoptExternalCloseExecution(context.Background(), pos)
+	if err != nil || !adopted {
+		t.Fatalf("neighbour close must not block adoption, adopted=%v err=%v", adopted, err)
+	}
+	var closeOrder models.FuturesManagedOrder
+	if err := orm.NewOrm().QueryTable(new(models.FuturesManagedOrder)).
+		Filter("position_id", pos.ID).Filter("intent", IntentClose).One(&closeOrder); err != nil {
+		t.Fatalf("adopted close order missing: %v", err)
+	}
+	if closeOrder.ExchangeOrderID != "900222" || closeOrder.FilledQty != 2 {
+		t.Fatalf("adopted the wrong order: %+v", closeOrder)
+	}
+}
