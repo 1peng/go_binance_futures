@@ -27,6 +27,13 @@ var proxyPool *binanceproxy.Pool
 var client *binance.Client
 
 func init() {
+	// The go-binance default spot WS endpoints use port 9443, which is not
+	// reachable on every network path (TCP connects, then TLS dies with EOF and
+	// the feed restarts forever). Port 443 serves the same streams, so pin the
+	// raw and combined endpoints there.
+	binance.BaseWsMainURL = "wss://stream.binance.com/ws"
+	binance.BaseCombinedMainURL = "wss://stream.binance.com/stream?streams="
+
 	var err error
 	proxyPool, err = binanceproxy.New(proxy_url)
 	if err != nil {
