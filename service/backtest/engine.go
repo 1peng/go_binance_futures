@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	strategyservice "go_binance_futures/service/strategy"
@@ -53,6 +56,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	if strategy.Version == "" {
 		strategy.Version = strategyservice.StrategySnapshotHash(strategy.TechnologyJSON, strategy.StrategyJSON)
 	}
+	var machines []vm.VM
 	var rules []Rule
 	if err := json.Unmarshal([]byte(strategy.StrategyJSON), &rules); err != nil {
 		return Result{}, fmt.Errorf("decode strategy rules: %w", err)
@@ -67,6 +71,10 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	}
 	if mode == ResolutionModeStandard && !engine.disableStandardOptimizations {
 		environment.enableStandardOptimizations(strategy.StrategyJSON)
+		environment.prepareReplayBuffers()
+		environment.entry = newEntryWindow(environment, rules)
+		environment.exit = newRuleWindow(environment, rules, true)
+		machines = make([]vm.VM, len(rules))
 	} else if mode == ResolutionModeAdaptive && !engine.disableAdaptiveOptimizations {
 		environment.enableStandardOptimizations(strategy.StrategyJSON)
 		environment.adaptiveOptimized = true
@@ -81,7 +89,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	if progress != nil {
 		progress(0, len(bars))
 	}
-	result := Result{DatasetID: dataset.DatasetID, DatasetSpecHash: dataset.DatasetSpecHash, DataHash: dataset.DataHash, StrategyVersion: strategy.Version, EngineVersion: engineVersion, MarketConditionModel: MarketConditionModel, ResolutionMode: mode, ResolutionModel: resolutionModel, Trades: []Trade{}, Events: []AuditEvent{}, Equity: make([]EquityPoint, 0, len(bars))}
+	result := Result{DatasetID: dataset.DatasetID, DatasetSpecHash: dataset.DatasetSpecHash, DataHash: dataset.DataHash, StrategyVersion: strategy.Version, EngineVersion: engineVersion, MarketConditionModel: MarketConditionModel, ResolutionMode: mode, ResolutionModel: resolutionModel, Trades: []Trade{}, Events: []AuditEvent{}}
 	adaptiveState := adaptiveRunState{factory: engine.ResolutionProviderFactory, activity: engine.ResolutionActivity}
 	if mode == ResolutionModeAdaptive {
 		adaptiveState.prepareCloseProfiles(rules)
@@ -89,16 +97,43 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 	defer adaptiveState.close()
 	cash := config.InitialEquity
 	peak := cash
+	var writer *equityWriter
+	if machines != nil && len(bars) >= 65536 && runtime.GOMAXPROCS(0) > 1 {
+		writer = newEquityWriter(bars, cash)
+		defer writer.close()
+	} else {
+		result.Equity = make([]EquityPoint, len(bars))
+	}
+	precision := utils.GetPow(config.QuantityStepSize)
 	var position *Position
 	var pending *PendingAction
+	var scalar *scalarReplay
 	fundingIndex := 0
 	eventSeq := 0
-	equitySeq := 0
+	var audit replayAudit
+	var stream *auditStream
 	compiled := map[int]*vm.Program{}
 	addEvent := func(at int64, typ, action, side string, price, qty float64, data any) {
 		eventSeq++
-		raw, _ := json.Marshal(data)
-		result.Events = append(result.Events, AuditEvent{Sequence: eventSeq, EventTime: at, Type: typ, Action: action, Side: side, Price: price, Quantity: qty, Data: raw})
+		e := AuditEvent{Sequence: eventSeq, EventTime: at, Type: typ, Action: action, Side: side, Price: price, Quantity: qty}
+		if stream != nil {
+			stream.add(e, data)
+			return
+		}
+		if machines == nil {
+			switch v := data.(type) {
+			case openSignal:
+				data = map[string]any{"strategy_name": v.Name, "market_condition": v.Condition}
+			case closeSignal:
+				data = map[string]any{"strategy_name": v.Name, "roi": v.ROI, "gate_reason": v.Reason}
+			case closedPnL:
+				data = map[string]any{"net_pnl": float64(v)}
+			}
+			e.Data, _ = json.Marshal(data)
+		} else {
+			e.Data = audit.encode(data)
+		}
+		result.Events = append(result.Events, e)
 	}
 	advanceFunding := func(until int64, fallbackMark float64) {
 		for fundingIndex < len(dataset.Funding) && dataset.Funding[fundingIndex].FundingTime <= until {
@@ -121,7 +156,8 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			addEvent(fund.FundingTime, "position", "funding", position.Side, mark, position.Quantity, map[string]any{"funding_rate": fund.FundingRate, "funding_pnl": payment})
 		}
 	}
-	for index, bar := range bars {
+	for index := 0; index < len(bars); index++ {
+		bar := &bars[index]
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
@@ -139,7 +175,13 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 					if config.PositionMode == PositionModeFixedMargin {
 						// Reuse live's StepSize-based precision rather than changing
 						// historical fill prices or the slippage model.
-						qty = utils.GetTradePrecision(qty, config.QuantityStepSize)
+						if machines != nil && precision >= 0 && precision <= 18 {
+							// FormatFloat uses the same decimal rounding as the live %f path.
+							var buf [48]byte
+							qty, _ = strconv.ParseFloat(string(strconv.AppendFloat(buf[:0], qty, 'f', precision, 64)), 64)
+						} else {
+							qty = utils.GetTradePrecision(qty, config.QuantityStepSize)
+						}
 						notional = qty * fill
 					}
 					fee := notional * config.FeeRate
@@ -164,15 +206,26 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 				}
 				var trade Trade
 				trade, cash = closePosition(*position, dataset.Symbol, bar.OpenTime, bar.Open, reason, action, config, cash, len(result.Trades)+1)
+				if machines != nil && len(result.Trades) == 512 {
+					// Reserve once from observed turnover, bounded for short bursts.
+					estimate := int(min(int64(65536), 576*int64(len(bars))/int64(index+1)))
+					result.Trades = slices.Grow(result.Trades, estimate-len(result.Trades))
+					if writer != nil && estimate >= 2048 && runtime.GOMAXPROCS(0) >= 3 {
+						stream = newAuditStream(result.Events, estimate*8)
+						defer stream.close()
+					} else {
+						result.Events = slices.Grow(result.Events, max(0, estimate*8-len(result.Events)))
+					}
+				}
 				result.Trades = append(result.Trades, trade)
 				addEvent(bar.OpenTime, "order", "close", trade.Side, trade.ExitPrice, trade.Quantity, action)
 				addEvent(bar.OpenTime, "fill", "close", trade.Side, trade.ExitPrice, trade.Quantity, nil)
-				addEvent(bar.OpenTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, map[string]any{"net_pnl": trade.NetPnL})
+				addEvent(bar.OpenTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, closedPnL(trade.NetPnL))
 				position = nil
 			}
 		}
 		if mode == ResolutionModeAdaptive && position != nil {
-			decision, adaptiveErr := adaptiveState.evaluateROIClose(ctx, dataset, environment, bar, position, cash, config, rules, compiled, advanceFunding)
+			decision, adaptiveErr := adaptiveState.evaluateROIClose(ctx, dataset, environment, *bar, position, cash, config, rules, compiled, advanceFunding)
 			if adaptiveErr != nil {
 				return Result{}, adaptiveErr
 			}
@@ -197,40 +250,130 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		// Evaluate minute-close strategy rules with the same K-line time semantics as live
 		// InitParseEnv: [0] is the currently forming interval reconstructed only from
 		// 1m data observed through this minute, while [1] is the latest completed bar.
-		if warmupAvailable && bar.CloseTime >= warmupReadyAt {
-			env, condition, envErr := environment.BuildMinuteClose(bar.CloseTime, bar, position, cash, config)
+		ready := warmupAvailable && bar.CloseTime >= warmupReadyAt
+		if scalar != nil && !scalar.advance(bar) {
+			scalar.invalidate(environment)
+			scalar = nil
+		}
+		if w := environment.entry; ready && w != nil && position == nil && pending == nil && w.skipUntil != 0 {
+			// Only flat, continuous minutes can share an equity value.
+			// The next event resumes normal processing at the exact boundary.
+			start := index
+			for index < len(bars) {
+				m := &bars[index]
+				if m.CloseTime >= w.skipUntil || w.priceWatch.changed(m.Close) || m.Interval != "1m" || index == 0 || m.OpenTime != bars[index-1].OpenTime+60000 || m.CloseTime != m.OpenTime+59999 {
+					break
+				}
+				if err := ctx.Err(); err != nil {
+					return Result{}, err
+				}
+				if scalar != nil && index > start && !scalar.advance(m) {
+					scalar.invalidate(environment)
+					scalar = nil
+				}
+				if writer == nil {
+					point := &result.Equity[index]
+					point.Sequence, point.BarTime = index+1, m.CloseTime
+					point.Equity, point.Cash, point.DrawdownPct = cash, cash, result.Equity[start-1].DrawdownPct
+				}
+				index++
+				if progress != nil {
+					progress(index, len(bars))
+				}
+			}
+			w.skipUntil = 0
+			if index > start {
+				if writer != nil {
+					writer.record(index, cash, nil)
+				}
+				advanceFunding(bars[index-1].CloseTime, bars[index-1].Close)
+				if scalar == nil && index < len(bars) && environment.minuteCloseOverlays != nil {
+					environment.catchUpOverlays(bars[start:index], bars[index])
+				}
+				index--
+				continue
+			}
+		}
+		if ready && machines != nil && position != nil && environment.skipExit(position, bar.Close, bar.CloseTime, config) {
+			if scalar == nil {
+				if err := environment.advanceClosedGate(*bar); err != nil {
+					return Result{}, err
+				}
+			}
+		} else if ready {
+			var env map[string]any
+			var condition int
+			var envErr error
+			if scalar != nil {
+				if position != nil {
+					env = scalar.exit.scalarExit(position, *bar, config.Leverage)
+				} else if scalar.enter(bar) {
+					env = scalar.entry.env
+				} else {
+					scalar.invalidate(environment)
+					scalar = nil
+				}
+			}
+			if scalar == nil {
+				env, condition, envErr = environment.BuildMinuteClose(bar.CloseTime, *bar, position, cash, config)
+			}
 			if envErr == nil {
 				if position != nil {
 					roi, _ := env["ROI"].(float64)
 					gateReason := closeGateReason(roi, config)
 					if gateReason != "" {
-						rule, ok, evalErr := evaluateRules(rules, position.Side, env, compiled, true)
+						rule, ok, evalErr := evaluateWindowRules(rules, position.Side, env, compiled, true, environment.exit, machines)
 						if evalErr != nil {
 							return Result{}, evalErr
 						}
 						if ok {
-							pending = &PendingAction{Action: "close", Side: position.Side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: strategyservice.RuleHash(rule.Code), ExitReason: gateReason, SignalTime: bar.CloseTime, MarketCondition: condition}
-							addEvent(bar.CloseTime, "signal", rule.Type, position.Side, bar.Close, position.Quantity, map[string]any{"strategy_name": rule.Name, "roi": roi, "gate_reason": gateReason})
+							pending = &PendingAction{Action: "close", Side: position.Side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: audit.hash(rule.Code), ExitReason: gateReason, SignalTime: bar.CloseTime, MarketCondition: condition}
+							addEvent(bar.CloseTime, "signal", rule.Type, position.Side, bar.Close, position.Quantity, closeSignal{rule.Name, roi, gateReason})
 						}
 					}
 				}
 				if position == nil && pending == nil {
-					rule, ok, evalErr := evaluateRules(rules, "", env, compiled, false)
+					if environment.entry != nil {
+						environment.entry.readLive = false
+						environment.entry.observed = 0
+						environment.entry.priceWatch = priceWatch{}
+					}
+					rule, ok, evalErr := evaluateWindowRules(rules, "", env, compiled, false, environment.entry, machines)
 					if evalErr != nil {
 						return Result{}, evalErr
 					}
+					if !ok && environment.entry != nil {
+						environment.entry.cacheNegative()
+					}
 					if ok {
+						if scalar == nil && environment.entry != nil && len(environment.entry.fields) == 0 && len(result.Trades) > 0 {
+							scalar = environment.scalarReplay()
+						}
 						side := "LONG"
 						if rule.Type == "short" {
 							side = "SHORT"
 						}
-						pending = &PendingAction{Action: "open", Side: side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: strategyservice.RuleHash(rule.Code), SignalTime: bar.CloseTime, MarketCondition: condition}
-						addEvent(bar.CloseTime, "signal", rule.Type, side, bar.Close, 0, map[string]any{"strategy_name": rule.Name, "market_condition": condition})
+						pending = &PendingAction{Action: "open", Side: side, StrategyName: rule.Name, StrategyType: rule.Type, StrategyHash: audit.hash(rule.Code), SignalTime: bar.CloseTime, MarketCondition: condition}
+						addEvent(bar.CloseTime, "signal", rule.Type, side, bar.Close, 0, openSignal{rule.Name, condition})
 					}
 				}
 			} else if !errors.Is(envErr, ErrInsufficientHistoricalBars) {
 				return Result{}, envErr
 			}
+		}
+		if writer != nil {
+			if index != len(bars)-1 || position == nil {
+				writer.record(index+1, cash, position)
+				if progress != nil {
+					progress(index+1, len(bars))
+				}
+				continue
+			}
+			// A forced close first marks the position and then replaces
+			// the last point. Only the final value enters return statistics.
+			writer.close()
+			result.Equity = writer.points
+			peak = writer.peak
 		}
 		unrealized := unrealizedPnL(position, bar.Close)
 		equity := cash + unrealized
@@ -241,12 +384,11 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 		if peak > 0 {
 			dd = (peak - equity) / peak * 100
 		}
-		equitySeq++
 		side := ""
 		if position != nil {
 			side = position.Side
 		}
-		result.Equity = append(result.Equity, EquityPoint{Sequence: equitySeq, BarTime: bar.CloseTime, Equity: equity, Cash: cash, UnrealizedPnL: unrealized, DrawdownPct: dd, PositionSide: side})
+		result.Equity[index] = EquityPoint{Sequence: index + 1, BarTime: bar.CloseTime, Equity: equity, Cash: cash, UnrealizedPnL: unrealized, DrawdownPct: dd, PositionSide: side}
 		if index == len(bars)-1 && position != nil {
 			action := PendingAction{Action: "close", Side: position.Side, StrategyName: "end_of_data", StrategyType: "end_of_data", StrategyHash: strategyservice.RuleHash("end_of_data")}
 			trade, newCash := closePosition(*position, dataset.Symbol, bar.CloseTime, bar.Close, "end_of_data", action, config, cash, len(result.Trades)+1)
@@ -254,7 +396,7 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			result.Trades = append(result.Trades, trade)
 			addEvent(bar.CloseTime, "order", "close", trade.Side, trade.ExitPrice, trade.Quantity, action)
 			addEvent(bar.CloseTime, "fill", "close", trade.Side, trade.ExitPrice, trade.Quantity, nil)
-			addEvent(bar.CloseTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, map[string]any{"net_pnl": trade.NetPnL})
+			addEvent(bar.CloseTime, "position", "closed", trade.Side, trade.ExitPrice, trade.Quantity, closedPnL(trade.NetPnL))
 			position = nil
 			last := &result.Equity[len(result.Equity)-1]
 			last.Cash = cash
@@ -272,8 +414,21 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 			progress(index+1, len(bars))
 		}
 	}
+	if stream != nil {
+		result.Events = stream.close()
+	}
 	interval, _ := intervalDuration(dataset.ExecutionInterval, timeForMillis(dataset.StartTime))
-	result.Metrics = calculateMetrics(result.Trades, result.Equity, config.InitialEquity, interval)
+	if writer != nil {
+		writer.close()
+		result.Equity = writer.points
+		if writer.start < len(bars) {
+			last := result.Equity[len(bars)-1]
+			writer.stats.add(last.Equity, last.DrawdownPct)
+		}
+		result.Metrics = summarizeTrades(result.Trades, result.Equity, config.InitialEquity, writer.stats.metrics(interval))
+	} else {
+		result.Metrics = calculateMetrics(result.Trades, result.Equity, config.InitialEquity, interval)
+	}
 	if mode == ResolutionModeAdaptive {
 		adaptiveState.finalize(&result)
 	}
@@ -281,6 +436,9 @@ func (engine Engine) RunWithResolution(ctx context.Context, dataset Dataset, str
 }
 
 func evaluateRules(rules []Rule, side string, env map[string]interface{}, cache map[int]*vm.Program, closing bool) (Rule, bool, error) {
+	return evaluateWindowRules(rules, side, env, cache, closing, nil, nil)
+}
+func evaluateWindowRules(rules []Rule, side string, env map[string]interface{}, cache map[int]*vm.Program, closing bool, window *entryWindow, machines []vm.VM) (Rule, bool, error) {
 	for index, rule := range rules {
 		if !rule.Enable {
 			continue
@@ -305,7 +463,15 @@ func evaluateRules(rules []Rule, side string, env map[string]interface{}, cache 
 			program = compiled
 			cache[index] = program
 		}
-		value, err := expr.Run(program, env)
+		var value any
+		var err error
+		if window != nil {
+			value, err = window.run(index, program, env)
+		} else if machines != nil {
+			value, err = machines[index].Run(program, env)
+		} else {
+			value, err = expr.Run(program, env)
+		}
 		if err != nil {
 			return Rule{}, false, fmt.Errorf("run strategy %s: %w", rule.Name, err)
 		}
